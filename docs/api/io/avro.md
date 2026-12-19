@@ -5,7 +5,8 @@
 Avro Object Container Files (OCF) include the writer schema in the header. Use
 `read_avro` to iterate over Arrow batches or call `read_all()` to build a table.
 Both OCF and framed I/O accept paths and binary file objects without seeking.
-The readers also accept buffers such as `bytes` and `memoryview`.
+The readers also accept contiguous byte buffers such as `bytes` and `memoryview`.
+Keep the buffer unchanged until iteration ends.
 
 ```python
 from io import BytesIO
@@ -28,7 +29,8 @@ Avro field names and give all-null columns a concrete type such as
 **OCF data integrity warning for arrow-avro 60.2.** The native writer uses
 embedded JSON for the data but derives the file header from the Arrow fields.
 Differences in field order or nullability can silently swap values or make the
-file unreadable. A reader can stall on a mismatched header.
+file unreadable. A reader can stall on a mismatched header. The writer accepts
+records with no fields, but the native reader skips blocks with zero data bytes.
 
 ::: arro3.io.read_avro
 ::: arro3.io.write_avro
@@ -51,6 +53,8 @@ A registry ID sets the prefix on each record. Pass the registered JSON as
 For SOE, pass the same JSON to `store.register` and `write_avro_stream` so
 the record name and fingerprint agree. For unions, keep branches in the same
 order and use the full Avro names of named branches as Arrow child names.
+Arrow fields can be nullable even when Avro requires a value. The writer checks
+the values that are present, including nested fields of non-null parents.
 Null values in a dense union must select the null branch.
 The example uses a Confluent ID of 7.
 
@@ -125,9 +129,9 @@ while (batch := decoder.finish()) is not None:
 - A trailing frame prefix with no body or an incomplete final OCF block
   can appear to be a clean end of input. Records whose entire encoding
   occupies zero bytes can be lost.
-- Sliced Boolean children of lists and maps can be written with incorrect
-  values. Nested nullable run-end encoded values can acquire an extra union tag.
-  In a nested union, a null selected from an integer branch can become zero.
+- Sliced run-end encoded arrays and sliced Boolean children of lists and maps
+  can be written with incorrect values. Nested nullable run-end encoded values
+  can acquire an extra union tag.
 - An Arrow field tagged `logicalType=uuid` can produce a string even under a
   fixed UUID schema. Quoted UUID metadata can produce a string header with a
   binary payload. Avoid custom Avro properties named `avro.name` because

@@ -2,14 +2,18 @@ use arrow_array::{RecordBatch, RecordBatchIterator};
 use arrow_avro::reader::ReaderBuilder;
 use arrow_avro::schema::AvroSchema;
 use arrow_schema::{ArrowError, SchemaRef};
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::PyMemoryView;
 use pyo3_arrow::export::Arro3RecordBatchReader;
 use pyo3_arrow::PyRecordBatchReader;
+
+use crate::utils::FileReader;
 
 mod files;
 mod schema;
 mod stream;
+mod validation;
 
 pub fn register(m: &Bound<PyModule>) -> PyResult<()> {
     let py = m.py();
@@ -32,19 +36,43 @@ pub fn register(m: &Bound<PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-// After a decode error the upstream reader may have a partially built batch.
-// End the Arrow stream after reporting the error once.
+// Python text streams can translate newlines before we see the encoded bytes.
+fn require_binary(file: &Bound<PyAny>) -> PyResult<()> {
+    if file.is_instance(&file.py().import("io")?.getattr("TextIOBase")?)? {
+        return Err(PyTypeError::new_err("Avro requires a binary stream"));
+    }
+    Ok(())
+}
+
+fn binary_reader(file: &Bound<PyAny>) -> PyResult<FileReader<false>> {
+    require_binary(file)?;
+    extract_input(file)
+}
+
+fn extract_input<'py, T: for<'a> FromPyObject<'a, 'py, Error = PyErr>>(
+    data: &Bound<'py, PyAny>,
+) -> PyResult<T> {
+    data.extract().or_else(|err| {
+        // PyArrow buffers expose signed bytes. Reinterpret without copying.
+        let Ok(view) = PyMemoryView::from(data) else {
+            return Err(err);
+        };
+        view.call_method1("cast", ("B",))?.extract()
+    })
+}
+
+// Drop the source on EOF or the first error. A failed decoder may still
+// contain a partially built batch.
 fn export_reader(
     schema: SchemaRef,
-    mut next: impl FnMut() -> Option<Result<RecordBatch, ArrowError>> + Send + 'static,
+    next: impl FnMut() -> Option<Result<RecordBatch, ArrowError>> + Send + 'static,
 ) -> Arro3RecordBatchReader {
-    let mut done = false;
+    let mut next = Some(next);
     let batches = std::iter::from_fn(move || {
-        if done {
-            return None;
+        let batch = next.as_mut()?();
+        if !matches!(batch, Some(Ok(_))) {
+            next = None;
         }
-        let batch = next();
-        done = !matches!(batch, Some(Ok(_)));
         batch
     });
     let reader = RecordBatchIterator::new(batches, schema);

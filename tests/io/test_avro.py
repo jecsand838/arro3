@@ -19,10 +19,12 @@ def test_read_avro_reader_schema():
     sync = bytes(range(16))
     header = b"Obj\x01\x02\x16avro.schema\x8c\x01" + EVENT.encode() + b"\x00" + sync
     data = header + b"\x06\x06\x01\x06\x7f" + sync
-    reader = read_avro(memoryview(data), batch_size=2)
+    source = bytearray(data)
+    reader = read_avro(memoryview(source), batch_size=2)
     assert isinstance(reader, RecordBatchReader)
     assert [batch.num_rows for batch in reader] == [2, 1]
-    assert pa.table(read_avro(data)).to_pydict() == {"x": [-1, 3, -64]}
+    source.clear()  # EOF releases the buffer even while the reader is alive.
+    assert pa.table(read_avro(pa.py_buffer(data))).to_pydict() == {"x": [-1, 3, -64]}
 
     # Project out x and populate a new field from its default.
     schema = """{"type":"record","name":"Event","fields":[
@@ -34,9 +36,11 @@ def test_read_avro_reader_schema():
     assert result.to_pydict() == {"label": ["new"] * 3}
     assert result.field("label").type == pa.string_view()
 
-    reader = read_avro(data[:-1] + b"\xff")
+    source = bytearray(data[:-1] + b"\xff")
+    reader = read_avro(source)
     with pytest.raises(Exception, match="sync marker"):
-        reader.read_all()
+        reader.read_next_batch()
+    source.clear()
 
 
 @pytest.mark.parametrize(
@@ -216,6 +220,34 @@ def test_avro_flush_error():
         write_avro(pa.table({"x": [1]}), FailingSink())
 
 
+def test_invalid_write_count():
+    class InvalidSink(BytesIO):
+        def write(self, data):
+            return len(data) + 1
+
+    with pytest.raises(Exception, match="write.*more bytes"):
+        write_avro(pa.table({"x": [1]}), InvalidSink())
+
+
+@pytest.mark.parametrize("framed", [False, True])
+def test_write_error_is_not_retried(framed):
+    class FailingSink(BytesIO):
+        attempts = 0
+
+        def write(self, data):
+            self.attempts += 1
+            raise OSError("write failed")
+
+    output = FailingSink()
+    data = pa.table({"x": [1]})
+    with pytest.raises(Exception, match="write failed"):
+        if framed:
+            write_avro_stream(data, output, fingerprint_strategy=fingerprint.rabin())
+        else:
+            write_avro(data, output)
+    assert output.attempts == 1
+
+
 @pytest.mark.xfail(
     strict=True,
     raises=KnownAvroFailure,
@@ -225,7 +257,7 @@ def test_truncated_ocf():
     output = BytesIO()
     write_avro(pa.table({"x": [1, 2, 3]}), output)
     reader = read_avro(output.getvalue()[:-1])
-    assert_truncated(reader.read_all, match="(?i)truncated|eof|incomplete")
+    assert_truncated(lambda: next(reader, None), match="(?i)truncated|eof|incomplete")
 
 
 def test_writer_field_names():
@@ -258,11 +290,19 @@ def test_nested_writer_types_match_by_name():
         )
 
 
-def test_unrepresentable_ocf_fields():
+def test_untyped_ocf_field():
     with pytest.raises(ValueError, match="Null"):
         write_avro(pa.table({"x": [None]}), BytesIO())
-    with pytest.raises(ValueError, match="field"):
-        write_avro(pa.table({"x": [1]}).select([]), BytesIO())
+
+
+def test_write_zero_field_ocf():
+    output = BytesIO()
+    write_avro(pa.table({"x": [1, 2, 3]}).select([]), output, compression=None)
+    data = output.getvalue()
+    # Three records, zero payload bytes, between the two sync markers.
+    assert b'"fields":[]' in data
+    assert data[-18:-16] == b"\x06\x00"
+    assert data[-34:-18] == data[-16:]
 
 
 @pytest.mark.parametrize("metadata", [{}, {"avro.schema": EVENT}])
@@ -306,6 +346,13 @@ def test_binary_io_without_seek():
     table = pa.table({"x": [1, 2]})
     write_avro(table, output)
     assert pa.table(read_avro(Input(output.data))) == table
+
+
+def test_text_input():
+    source = StringIO("Obj\x01")
+    with pytest.raises(TypeError, match="binary"):
+        read_avro(source)
+    assert source.tell() == 0
 
 
 def test_text_sink():

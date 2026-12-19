@@ -14,7 +14,7 @@ use pyo3_arrow::export::{Arro3RecordBatch, Arro3RecordBatchReader, Arro3Schema};
 use pyo3_bytes::PyBytes;
 
 use super::schema::{wire_key, PySchemaStore};
-use super::{export_reader, reader_builder};
+use super::{binary_reader, export_reader, extract_input, reader_builder};
 use crate::utils::FileReader;
 
 impl PySchemaStore {
@@ -165,7 +165,10 @@ impl AvroPushDecoder {
         Ok(Self::build(schema_store.inner.clone(), key, builder)?)
     }
 
-    fn push(&mut self, data: PyBytes) -> PyArrowResult<usize> {
+    fn push(
+        &mut self,
+        #[pyo3(from_py_with = extract_input)] data: PyBytes,
+    ) -> PyArrowResult<usize> {
         let bytes = data.as_slice();
         self.feed(bytes)?;
         Ok(bytes.len())
@@ -213,7 +216,7 @@ impl AvroPushDecoder {
     strings="owned", strict=false, active_fingerprint=None
 ))]
 pub fn read_avro_stream(
-    mut file: FileReader<false>,
+    file: &Bound<PyAny>,
     schema_store: &PySchemaStore,
     reader_schema: Option<String>,
     batch_size: Option<usize>,
@@ -222,6 +225,7 @@ pub fn read_avro_stream(
     active_fingerprint: Option<&Bound<PyAny>>,
 ) -> PyArrowResult<Arro3RecordBatchReader> {
     let builder = reader_builder(reader_schema, batch_size, strings, strict)?;
+    let mut file = binary_reader(file)?;
     let (key, prefix) = match schema_store.initial_key(active_fingerprint)? {
         Some(key) => (key, Vec::new()),
         None => schema_store.first_key(&mut file)?,
@@ -260,17 +264,5 @@ pub fn read_avro_stream(
         }
         decoder.drain(source.is_none())
     };
-    Ok(export_reader(schema, move || {
-        next()
-            .map_err(|err| match err {
-                // Add guidance to the native diagnostic without retrying the input.
-                ArrowError::AvroError(msg) if msg.contains("Unknown fingerprint") => {
-                    ArrowError::SchemaError(format!(
-                        "{msg}. Expected {key:?}. Use AvroPushDecoder for multiple writer schemas."
-                    ))
-                }
-                other => other,
-            })
-            .transpose()
-    }))
+    Ok(export_reader(schema, move || next().transpose()))
 }

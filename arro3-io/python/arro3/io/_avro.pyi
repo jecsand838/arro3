@@ -1,5 +1,5 @@
-from pathlib import Path
-from typing import IO, Literal
+from os import PathLike
+from typing import Literal, Protocol
 
 import arro3.core as core
 import arro3.core.types as types
@@ -7,8 +7,15 @@ from typing_extensions import Buffer
 
 from .avro import FingerprintStrategy, SchemaStore
 
+class _Reader(Protocol):
+    def read(self, size: int, /) -> bytes: ...
+
+class _Writer(Protocol):
+    def write(self, data: bytes, /) -> int: ...
+    def flush(self) -> None: ...
+
 def read_avro(
-    file: IO[bytes] | Path | str | Buffer,
+    file: _Reader | PathLike[str] | str | Buffer,
     *,
     reader_schema: str | None = None,
     batch_size: int | None = None,
@@ -18,7 +25,8 @@ def read_avro(
     """Read an Avro Object Container File (OCF) as Arrow record batches.
 
     Args:
-        file: Input path, binary file object or buffer.
+        file: Input path, binary file object or contiguous byte buffer.
+            Keep the buffer unchanged until the reader is exhausted.
         reader_schema: Optional Avro schema JSON for projection or schema evolution.
             By default, use the writer schema in the file header.
         batch_size: Maximum rows per batch. Defaults to 1024.
@@ -28,7 +36,7 @@ def read_avro(
 
 def write_avro(
     data: types.ArrowStreamExportable | types.ArrowArrayExportable,
-    file: IO[bytes] | Path | str,
+    file: _Writer | PathLike[str] | str,
     *,
     compression: Literal["none", "deflate", "snappy", "zstd"] | None = "deflate",
 ) -> None:
@@ -45,7 +53,7 @@ def write_avro(
     """
 
 def read_avro_stream(
-    file: IO[bytes] | Path | str | Buffer,
+    file: _Reader | PathLike[str] | str | Buffer,
     *,
     schema_store: SchemaStore,
     reader_schema: str | None = None,
@@ -63,7 +71,7 @@ def read_avro_stream(
     until the reader is exhausted.
 
     Args:
-        file: Input path, binary file object or buffer.
+        file: Input path, binary file object or contiguous byte buffer.
         schema_store: Writer schemas and framing format for the stream.
         reader_schema: Optional Avro schema JSON for projection or schema evolution.
         batch_size: Maximum rows per batch. Defaults to 1024.
@@ -76,7 +84,7 @@ def read_avro_stream(
 
 def write_avro_stream(
     data: types.ArrowStreamExportable | types.ArrowArrayExportable,
-    file: IO[bytes] | Path | str,
+    file: _Writer | PathLike[str] | str,
     *,
     fingerprint_strategy: FingerprintStrategy,
     writer_schema: str | None = None,
@@ -90,8 +98,8 @@ def write_avro_stream(
             or `fingerprint.apicurio(id64)` from `arro3.io.avro`.
         writer_schema: Avro record schema JSON matching the input fields.
             If omitted, use the Arrow schema's `avro.schema` metadata or derive
-            a schema from Arrow. Required fields must have no nulls. Declare
-            nullable nested fields in both schemas. Named union branches must
+            a schema from Arrow. Required fields may be declared nullable in
+            Arrow if their values are present. Named union branches must
             use their full Avro names in the same order. For string UUIDs, use a
             16-byte fixed binary field with `logicalType` metadata set to `uuid`.
     """

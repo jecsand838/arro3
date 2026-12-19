@@ -17,6 +17,6 @@ def assert_truncated(finish, match):
     except Exception as error:
         assert re.search(match, str(error)), str(error)
     else:
-        if result is None or result.num_rows == 0:
+        if result is None:
             raise KnownAvroFailure("Truncated input was treated as clean EOF")
-        raise AssertionError("Unexpected records after truncated input")
+        raise AssertionError("Unexpected batch after truncated input")

@@ -1,6 +1,7 @@
 import struct
 import sysconfig
-from io import BytesIO
+from functools import partial
+from io import BytesIO, TextIOWrapper
 
 import pyarrow as pa
 import pytest
@@ -157,7 +158,7 @@ def test_schema_changes():
 
     reader = read_avro_stream(frames, schema_store=store)
     assert pa.schema(reader.schema).names == ["x", "s"]
-    with pytest.raises(Exception, match="AvroPushDecoder"):
+    with pytest.raises(Exception, match="Unknown fingerprint.*8"):
         reader.read_all()
 
 
@@ -167,7 +168,7 @@ def test_change_id_same_schema():
     frames = ROW + ROW.replace(HEADER, b"\x00\x00\x00\x00\x08")
     reader = read_avro_stream(frames, schema_store=store, batch_size=1)
     assert reader.read_next_batch().num_rows == 1
-    with pytest.raises(Exception, match="AvroPushDecoder"):
+    with pytest.raises(Exception, match="Unknown fingerprint.*8"):
         reader.read_next_batch()
 
 
@@ -226,7 +227,7 @@ def test_truncated_frame(size, push):
     else:
         reader = read_avro_stream(frames, schema_store=store, batch_size=1)
         assert reader.read_next_batch().num_rows == 1
-        finish = reader.read_all
+        finish = partial(next, reader, None)
     assert_truncated(finish, match="Truncated|bad varint")
 
 
@@ -248,12 +249,43 @@ def test_empty_stream_and_bad_keys():
         AvroPushDecoder(schema_store=store, batch_size=0)
 
 
-def test_unknown_key_terminates_reader():
-    reader = read_avro_stream(
-        b"\x00\x00\x00\x00\x09\x00", schema_store=store_for_pair()
+def test_text_input():
+    store = SchemaStore.confluent()
+    store.set(7, LONG)
+    data = HEADER + b"\r"  # Newline translation would turn -7 into 5.
+    assert (
+        pa.table(read_avro_stream(BytesIO(data), schema_store=store))["x"][0].as_py()
+        == -7
     )
-    with pytest.raises(Exception, match="9"):
+    source = TextIOWrapper(BytesIO(data), encoding="utf-8")
+    with pytest.raises(TypeError, match="binary"):
+        read_avro_stream(source, schema_store=store)
+    assert source.tell() == 0
+
+
+def test_exhausted_reader_releases_buffer():
+    data = bytearray(ROW)
+    reader = read_avro_stream(data, schema_store=store_for_pair())
+    assert [batch.num_rows for batch in reader] == [1]
+    data.clear()
+
+
+def test_signed_byte_buffer():
+    data = pa.py_buffer(ROW)
+    store = store_for_pair()
+    reader = read_avro_stream(data, schema_store=store)
+    decoder = AvroPushDecoder(schema_store=store)
+    assert decoder.push(data) == len(ROW)
+    assert pa.record_batch(decoder.finish()) == pa.record_batch(next(reader))
+
+
+def test_unknown_key_terminates_reader():
+    data = bytearray(b"\x00\x00\x00\x00\x09\x00")
+    reader = read_avro_stream(data, schema_store=store_for_pair())
+    with pytest.raises(Exception, match="Unknown fingerprint.*9") as error:
         reader.read_next_batch()
+    assert "AvroPushDecoder" not in str(error.value)
+    data.clear()
     with pytest.raises(StopIteration):
         reader.read_next_batch()
 
@@ -334,6 +366,91 @@ def test_nested_record_names_and_field_order():
     )
 
 
+@pytest.mark.parametrize(
+    "avro_type, values, payload",
+    [
+        (
+            '{"type":"array","items":"long"}',
+            pa.array([[1, 2], [None]]),
+            b"\x04\x02\x04\x00",
+        ),
+        (
+            '{"type":"record","name":"Item","fields":[{"name":"a","type":"long"}]}',
+            pa.array([{"a": 2}, {"a": None}]),
+            b"\x04",
+        ),
+        (
+            '{"type":"map","values":"long"}',
+            pa.array(
+                [[("k", 2)], [("k", None)]], type=pa.map_(pa.string(), pa.int64())
+            ),
+            b"\x02\x02k\x04\x00",
+        ),
+    ],
+)
+def test_required_children(avro_type, values, payload):
+    schema = LONG.replace('"long"', avro_type)
+    # Arrow infers nullable children. Only the second row has a null.
+    table = pa.table({"x": values})
+    assert encode(table.slice(0, 1), schema) == HEADER + payload
+    with pytest.raises(Exception, match="contains nulls"):
+        encode(table.slice(1), schema)
+
+
+def test_null_parent_masks_required_child():
+    values = pa.StructArray.from_arrays(
+        [pa.array([None, 2])], names=["a"], mask=pa.array([True, False])
+    )
+    schema = LONG.replace(
+        '"long"',
+        '["null",{"type":"record","name":"Item","fields":[{"name":"a","type":"long"}]}]',
+    )
+    assert (
+        encode(pa.table({"x": values}), schema)
+        == HEADER + b"\x00" + HEADER + b"\x02\x04"
+    )
+
+
+def test_required_child_in_derived_schema():
+    item = pa.field("item", pa.int64(), nullable=False)
+    table = pa.table({"x": pa.array([[None]], type=pa.large_list(item))})
+    with pytest.raises(Exception, match="contains nulls"):
+        encode(table, None)
+
+
+def test_nested_union_selection():
+    union = pa.UnionArray.from_dense(
+        pa.array([4, 6, 8, 6], pa.int8()),
+        pa.array([0, 0, 0, 1], pa.int32()),
+        [pa.nulls(1), pa.array([1, None]), pa.array(["a"])],
+        type_codes=[4, 6, 8],
+    )
+    table = pa.table({"x": pa.ListArray.from_arrays([0, 3, 4], union)})
+    schema = LONG.replace('"long"', '{"type":"array","items":["null","long","string"]}')
+    assert (
+        encode(table.slice(0, 1), schema) == HEADER + b"\x06\x00\x02\x02\x04\x02a\x00"
+    )
+    with pytest.raises(Exception, match="null branch"):
+        encode(table.slice(1), schema)
+    with pytest.raises(Exception, match="null branch"):
+        encode(table.slice(1), None)
+
+
+def test_union_branch_with_logical_null():
+    runs = pa.RunEndEncodedArray.from_arrays(
+        pa.array([1], pa.int16()), pa.array([None], pa.int64())
+    )
+    union = pa.UnionArray.from_dense(
+        pa.array([1], pa.int8()),
+        pa.array([0], pa.int32()),
+        [pa.nulls(0), runs, pa.array([], pa.string())],
+    )
+    with pytest.raises(Exception, match="null branch"):
+        encode(
+            pa.table({"x": union}), LONG.replace('"long"', '["null","long","string"]')
+        )
+
+
 def test_required_field_checks_logical_nulls():
     runs = pa.RunEndEncodedArray.from_arrays(
         pa.array([2, 3, 5], pa.int16()), pa.array([1, None, 3])
@@ -341,6 +458,9 @@ def test_required_field_checks_logical_nulls():
     table = pa.table({"x": runs})
     with pytest.raises(Exception, match="Required Avro field 'x' contains nulls"):
         encode(table, LONG)
+    required = pa.schema([pa.field("x", runs.type, nullable=False)])
+    with pytest.raises(Exception, match="Required Avro field 'x' contains nulls"):
+        encode(pa.table({"x": runs}, schema=required), None)
     nullable = LONG.replace('"long"', '["null","long"]')
     store = SchemaStore.confluent()
     store.set(7, nullable)

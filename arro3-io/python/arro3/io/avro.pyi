@@ -1,4 +1,4 @@
-from typing import Literal
+from typing import Literal, Never, Self
 
 import arro3.core as core
 from typing_extensions import Buffer
@@ -15,6 +15,7 @@ class SchemaStore:
     a snapshot of the store when created.
     """
 
+    def __new__(cls, _: Never, /) -> Self: ...
     @staticmethod
     def rabin() -> SchemaStore:
         """Create a store for single-object encoding with 64-bit Rabin fingerprints."""
@@ -45,6 +46,7 @@ class FingerprintStrategy:
     Also available as `arro3.io.avro.fingerprint`.
     """
 
+    def __new__(cls, _: Never, /) -> Self: ...
     @staticmethod
     def rabin() -> FingerprintStrategy:
         """Use single-object encoding with the writer schema's Rabin fingerprint."""

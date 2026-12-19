@@ -164,7 +164,17 @@ impl<const REQUIRE_SEEK: bool> Write for FileWriter<REQUIRE_SEEK> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
             Self::File(f) => f.write(buf),
-            Self::FileLike(f) => f.write(buf),
+            Self::FileLike(f) => {
+                let n = f.write(buf)?;
+                // BufWriter trusts the count when draining its buffer.
+                if n > buf.len() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "write() reported more bytes than supplied",
+                    ));
+                }
+                Ok(n)
+            }
         }
     }
 
