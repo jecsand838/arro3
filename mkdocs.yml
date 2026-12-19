@@ -37,6 +37,7 @@ nav:
       - api/compute.md
       - arro3.io:
           - api/io/arrow-ipc.md
+          - api/io/avro.md
           - api/io/csv.md
           - api/io/json.md
           - api/io/parquet.md

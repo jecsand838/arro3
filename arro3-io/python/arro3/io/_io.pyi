@@ -1,9 +1,16 @@
+from . import avro
+from ._avro import read_avro, read_avro_stream, write_avro, write_avro_stream
 from ._csv import infer_csv_schema, read_csv, write_csv
 from ._ipc import read_ipc, read_ipc_stream, write_ipc, write_ipc_stream
 from ._json import infer_json_schema, read_json, write_json, write_ndjson
 from ._parquet import read_parquet, read_parquet_async, write_parquet
 
 __all__ = [
+    "avro",
+    "read_avro",
+    "read_avro_stream",
+    "write_avro",
+    "write_avro_stream",
     "infer_csv_schema",
     "read_csv",
     "write_csv",

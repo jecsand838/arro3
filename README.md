@@ -32,7 +32,7 @@ Consult the documentation: <https://kylebarron.dev/arro3>.
 [io-pypi-img]: https://static.pepy.tech/badge/arro3-io/month
 [io-pypi-link]: https://pypi.org/project/arro3-io/
 
-- Streaming-capable readers and writers for Parquet, Arrow IPC, JSON, and CSV.
+- Streaming-capable readers and writers for Parquet, Arrow IPC, Avro, JSON, and CSV.
 
 ### arro3-compute
 
