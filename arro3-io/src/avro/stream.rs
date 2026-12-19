@@ -18,11 +18,15 @@ use super::{binary_reader, export_reader, extract_input, reader_builder};
 use crate::utils::FileReader;
 
 impl PySchemaStore {
-    fn initial_key(&self, key: Option<&Bound<PyAny>>) -> PyResult<Option<Fingerprint>> {
+    fn initial_key(
+        &self,
+        key: Option<&Bound<PyAny>>,
+        registered: &[Fingerprint],
+    ) -> PyResult<Option<Fingerprint>> {
         if let Some(key) = key {
             return self.key(key).map(Some);
         }
-        match self.inner.fingerprints().as_slice() {
+        match registered {
             [] => Err(PyValueError::new_err(
                 "schema_store must contain a writer schema",
             )),
@@ -161,7 +165,8 @@ impl AvroPushDecoder {
         active_fingerprint: Option<&Bound<PyAny>>,
     ) -> PyArrowResult<Self> {
         let builder = reader_builder(reader_schema, batch_size, strings, strict)?;
-        let key = schema_store.initial_key(active_fingerprint)?;
+        let key =
+            schema_store.initial_key(active_fingerprint, &schema_store.inner.fingerprints())?;
         Ok(Self::build(schema_store.inner.clone(), key, builder)?)
     }
 
@@ -226,7 +231,8 @@ pub fn read_avro_stream(
 ) -> PyArrowResult<Arro3RecordBatchReader> {
     let builder = reader_builder(reader_schema, batch_size, strings, strict)?;
     let mut file = binary_reader(file)?;
-    let (key, prefix) = match schema_store.initial_key(active_fingerprint)? {
+    let registered = schema_store.inner.fingerprints();
+    let (key, prefix) = match schema_store.initial_key(active_fingerprint, &registered)? {
         Some(key) => (key, Vec::new()),
         None => schema_store.first_key(&mut file)?,
     };
@@ -264,5 +270,26 @@ pub fn read_avro_stream(
         }
         decoder.drain(source.is_none())
     };
-    Ok(export_reader(schema, move || next().transpose()))
+    Ok(export_reader(schema, move || {
+        next()
+            .map_err(|err| reader_error(err, key, &registered))
+            .transpose()
+    }))
+}
+
+// The single-writer decoder reports any other key as unknown. Only add
+// schema-change guidance when the original store actually knows that key.
+fn reader_error(err: ArrowError, expected: Fingerprint, registered: &[Fingerprint]) -> ArrowError {
+    let ArrowError::AvroError(message) = &err else {
+        return err;
+    };
+    // arrow-avro only exposes the offending key in the diagnostic.
+    if let Some(found) = message.strip_prefix("Parser error: Unknown fingerprint: ") {
+        if registered.iter().any(|key| format!("{key:?}") == found) {
+            return ArrowError::SchemaError(format!(
+                "Expected Avro fingerprint {expected:?}, got {found}. Use AvroPushDecoder for multiple writer schemas."
+            ));
+        }
+    }
+    err
 }

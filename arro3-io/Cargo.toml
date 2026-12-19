@@ -51,4 +51,5 @@ pyo3-async-runtimes = { workspace = true, features = [
 pyo3-bytes = { workspace = true }
 pyo3-file = { workspace = true }
 pyo3-object_store = { workspace = true, optional = true }
+serde_json = "1"
 thiserror = { workspace = true }

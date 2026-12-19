@@ -34,8 +34,8 @@ pub fn read_avro(
 
 /// Write Arrow data to an Avro Object Container File.
 ///
-/// In arrow-avro 60.2 an embedded avro.schema with a different field order
-/// or nullability from the Arrow fields can corrupt the output.
+/// In arrow-avro 60.2, differences in field order, nullability or encoding
+/// between an embedded avro.schema and the derived header can corrupt the output.
 #[pyfunction]
 #[pyo3(signature = (data, file, *, compression="deflate"))]
 pub fn write_avro(

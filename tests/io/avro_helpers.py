@@ -1,8 +1,20 @@
 import re
+from contextlib import contextmanager
 
 
 class KnownAvroFailure(AssertionError):
     """Only the exact result reproduced with arrow-avro can trigger an xfail."""
+
+
+@contextmanager
+def known_avro_error(message, *, when=True, error_type=Exception):
+    """Recognize a native failure only at the decoder call that produces it."""
+    try:
+        yield
+    except Exception as error:
+        if when and type(error) is error_type and str(error) == message:
+            raise KnownAvroFailure(message) from error
+        raise
 
 
 def assert_avro_result(actual, expected, *, known_failure):

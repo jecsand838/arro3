@@ -44,7 +44,7 @@ def write_avro(
 
     Uses the Arrow schema's `avro.schema` metadata when present, otherwise
     derives the schema from Arrow. With arrow-avro 60.2 the header is always
-    derived. Different field orders or nullability can corrupt the output.
+    derived. Different field orders, nullability or encodings can corrupt the output.
 
     Args:
         data: Arrow table, record batch or record batch reader to write.
@@ -98,8 +98,9 @@ def write_avro_stream(
             or `fingerprint.apicurio(id64)` from `arro3.io.avro`.
         writer_schema: Avro record schema JSON matching the input fields.
             If omitted, use the Arrow schema's `avro.schema` metadata or derive
-            a schema from Arrow. Required fields may be declared nullable in
-            Arrow if their values are present. Named union branches must
-            use their full Avro names in the same order. For string UUIDs, use a
-            16-byte fixed binary field with `logicalType` metadata set to `uuid`.
+            a schema from Arrow. An Avro `long` accepts narrower Arrow integers.
+            Required fields may be nullable in Arrow if their values are present.
+            Named union branches must use their full Avro names in the same
+            order. For string UUIDs, use a 16-byte fixed binary field with
+            `logicalType` metadata set to `uuid`.
     """

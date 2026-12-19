@@ -25,20 +25,26 @@ fn named_type(field: &Field) -> bool {
         .is_some_and(|name| name.split('.').all(valid_name))
 }
 
-// Avro resolves fields by name. Ambiguous names and metadata that overwrites
-// a generated field definition can silently change which values get written.
+// Arrow metadata values are interpreted as JSON when valid, otherwise as text.
+fn metadata_conflicts(value: Option<&String>, expected: &str) -> bool {
+    value.is_some_and(|s| match serde_json::from_str::<serde_json::Value>(s) {
+        Ok(value) => value != expected,
+        Err(_) => s != expected,
+    })
+}
+
+// Avro resolves fields by name. Reject ambiguous names and metadata that
+// would override a generated field definition.
 fn check_fields(fields: &Fields, derive: bool) -> PyResult<()> {
-    let mut names = HashSet::new();
+    let mut names = HashSet::with_capacity(fields.len());
     for field in fields {
-        if derive
-            && (field.metadata().contains_key("type") || field.metadata().contains_key("name"))
-        {
+        let name = field.name();
+        let meta = field.metadata();
+        if derive && (meta.contains_key("type") || metadata_conflicts(meta.get("name"), name)) {
             return Err(PyValueError::new_err(format!(
-                "Field metadata conflicts with Avro field '{}'",
-                field.name()
+                "Field metadata conflicts with Avro field '{name}'"
             )));
         }
-        let name = field.name();
         if !valid_name(name) || !names.insert(name) {
             return Err(PyValueError::new_err(format!(
                 "Invalid or duplicate Avro field name '{name}'"
@@ -55,14 +61,12 @@ fn check_children(field: &Field, derive: bool) -> PyResult<()> {
     use DataType::*;
     match field.data_type() {
         Struct(fields) => check_fields(fields, derive),
-        Map(entries, _) => {
-            if let Struct(fields) = entries.data_type() {
-                for child in fields {
-                    check_children(child, derive)?;
-                }
-            }
-            Ok(())
-        }
+        Map(entries, _) => match entries.data_type() {
+            Struct(fields) => fields
+                .iter()
+                .try_for_each(|child| check_children(child, derive)),
+            _ => Ok(()),
+        },
         List(item)
         | LargeList(item)
         | FixedSizeList(item, _)
@@ -83,11 +87,12 @@ fn check_children(field: &Field, derive: bool) -> PyResult<()> {
 
 // Resolve the writer fields once, in the same order as the Arrow columns.
 pub(super) fn check_schema(schema: &Schema, ocf: bool) -> PyArrowResult<Fields> {
-    let json = schema.metadata.get(SCHEMA_METADATA_KEY);
+    let meta = schema.metadata();
+    let json = meta.get(SCHEMA_METADATA_KEY);
     // The OCF header is always derived, even when the writer has a schema.
     let derive = ocf || json.is_none();
     check_fields(schema.fields(), derive)?;
-    if derive && (schema.metadata.contains_key("fields") || schema.metadata.contains_key("type")) {
+    if derive && (meta.contains_key("fields") || metadata_conflicts(meta.get("type"), "record")) {
         return Err(PyValueError::new_err(
             "Schema metadata conflicts with the Avro record definition",
         )
@@ -103,7 +108,7 @@ pub(super) fn check_schema(schema: &Schema, ocf: bool) -> PyArrowResult<Fields> 
     let mut fields = Vec::with_capacity(schema.fields().len());
     for actual in schema.fields() {
         let field = &expected.fields()[expected.index_of(actual.name())?];
-        if !compatible_type(field, actual) {
+        if !compatible_type(field, actual, ocf) {
             return Err(PyValueError::new_err(format!(
                 "Incompatible Avro field '{}' for Arrow type {}",
                 field.name(),
@@ -118,27 +123,28 @@ pub(super) fn check_schema(schema: &Schema, ocf: bool) -> PyArrowResult<Fields> 
 
 // Compare the original Arrow fields. Deriving Avro from them first loses
 // dictionary encodings and can change union branches and their metadata.
-fn compatible_type(expected: &Field, actual: &Field) -> bool {
+fn compatible_type(expected: &Field, actual: &Field, ocf: bool) -> bool {
     use arrow_schema::TimeUnit::{Microsecond, Millisecond, Nanosecond, Second};
     use DataType::*;
+    let compatible = |a: &Field, b: &Field| compatible_type(a, b, ocf);
     match (expected.data_type(), actual.data_type()) {
-        (_, RunEndEncoded(_, values)) => compatible_type(expected, values),
+        (_, RunEndEncoded(_, values)) => compatible(expected, values),
         (Struct(a), Struct(b)) => {
             a.len() == b.len()
                 && b.iter().all(|f| {
                     a.find(f.name())
-                        .is_some_and(|(_, other)| compatible_type(other, f))
+                        .is_some_and(|(_, other)| compatible(other, f))
                 })
         }
         (
             List(a),
             List(b) | LargeList(b) | FixedSizeList(b, _) | ListView(b) | LargeListView(b),
-        ) => compatible_type(a, b),
+        ) => compatible(a, b),
         // Arrow maps bind keys and values by position. Their field names
         // are not part of the Avro schema.
         (Map(a, _), Map(b, _)) => match (a.data_type(), b.data_type()) {
             (Struct(a), Struct(b)) => {
-                a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| compatible_type(a, b))
+                a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| compatible(a, b))
             }
             _ => false,
         },
@@ -147,7 +153,7 @@ fn compatible_type(expected: &Field, actual: &Field) -> bool {
                 && a.len() == b.len()
                 && a.iter().zip(b.iter()).all(|((_, a), (_, b))| {
                     // Named Avro branches use their full name as the Arrow child name.
-                    (!named_type(a) || a.name() == b.name()) && compatible_type(a, b)
+                    (!named_type(a) || a.name() == b.name()) && compatible(a, b)
                 })
         }
         (FixedSizeBinary(a), FixedSizeBinary(b)) => {
@@ -162,6 +168,9 @@ fn compatible_type(expected: &Field, actual: &Field) -> bool {
                 }
         }
         (Utf8, ty) => ty.is_string(),
+        // Framed writes take the integer width from the supplied writer schema.
+        // For OCF, keep the type that the Arrow field declares in the file header.
+        (Int64, ty) if !ocf && ty.is_integer() => true,
         (Timestamp(unit, tz), Timestamp(other, zone)) => {
             tz.is_some() == zone.is_some()
                 && (unit == other || matches!((unit, other), (Millisecond, Second)))

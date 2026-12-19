@@ -19,7 +19,7 @@ dev-dependencies = [
     "pandas>=2.2.3",
     "pip>=24.2",
     "pyarrow>=21.0.0",
-    "pytest>=8.4.0",
+    "pytest>=8.3.3",
     "pre-commit>=4.3.0",
     "ruff>=0.15.2",
 ]

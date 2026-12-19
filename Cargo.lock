@@ -109,6 +109,7 @@ dependencies = [
  "pyo3-bytes",
  "pyo3-file",
  "pyo3-object_store",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 

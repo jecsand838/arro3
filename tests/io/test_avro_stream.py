@@ -9,7 +9,12 @@ from arro3.core import RecordBatch, RecordBatchReader, Table
 from arro3.io import read_avro_stream, write_avro_stream
 from arro3.io.avro import AvroPushDecoder, SchemaStore, fingerprint
 
-from .avro_helpers import KnownAvroFailure, assert_avro_result, assert_truncated
+from .avro_helpers import (
+    KnownAvroFailure,
+    assert_avro_result,
+    assert_truncated,
+    known_avro_error,
+)
 
 LONG = '{"type":"record","name":"Event","fields":[{"name":"x","type":"long"}]}'
 PAIR = '{"type":"record","name":"Event","fields":[{"name":"x","type":"long"},{"name":"s","type":"string"}]}'
@@ -71,17 +76,17 @@ def test_framed_round_trip(mode, key):
     assert decoder.finish() is None
 
 
+STREAM_ERROR = "C Data interface error: Cannot get next batch from input stream. Error code: 22. Producer error: "
+BAD_VARINT = "Avro error: Parser error: bad varint"
+ROW_COUNT = "Invalid argument error: all columns in a record batch must have the specified row count"
 SPLIT_VARINT = pytest.mark.xfail(
     strict=True,
-    raises=pytest.RaisesExc(Exception, match="Parser error: bad varint$"),
+    raises=KnownAvroFailure,
     reason="arrow-avro 60.2 rejects split varints",
 )
 PARTIAL_ROW = pytest.mark.xfail(
     strict=True,
-    raises=pytest.RaisesExc(
-        Exception,
-        match="all columns in a record batch must have the specified row count$",
-    ),
+    raises=KnownAvroFailure,
     reason="arrow-avro 60.2 retains partially decoded columns",
 )
 
@@ -89,22 +94,29 @@ PARTIAL_ROW = pytest.mark.xfail(
 def split_case(i):
     offset = i % len(ROW) - len(HEADER)
     if offset in (1, 2):  # In the long or just before the string length.
-        return pytest.param(i, marks=SPLIT_VARINT)
+        return pytest.param(i, "push", id=str(i), marks=SPLIT_VARINT)
     if offset > 2:
-        return pytest.param(i, marks=PARTIAL_ROW)
-    return i
+        # Flush fails as soon as a complete row accompanies a partial one.
+        flush = "first" if i > len(ROW) else "second"
+        return pytest.param(i, flush, id=str(i), marks=PARTIAL_ROW)
+    return pytest.param(i, None, id=str(i))
 
 
-@pytest.mark.parametrize("i", [split_case(i) for i in range(2 * len(ROW) + 1)])
-def test_push_every_split(i):
+@pytest.mark.parametrize("i, failure", [split_case(i) for i in range(2 * len(ROW) + 1)])
+def test_push_every_split(i, failure):
     frames = ROW * 2
     decoder = AvroPushDecoder(schema_store=store_for_pair())
     rows = []
-    for chunk in (frames[:i], frames[i:]):
-        assert decoder.push(chunk) == len(chunk)
-        while (batch := decoder.flush()) is not None:
+    for part, chunk in (("first", frames[:i]), ("second", frames[i:])):
+        with known_avro_error(BAD_VARINT, when=failure == "push" and part == "first"):
+            accepted = decoder.push(chunk)
+        assert accepted == len(chunk)
+        with known_avro_error(ROW_COUNT, when=failure == part):
+            batch = decoder.flush()
+        if batch is not None:
             assert isinstance(batch, RecordBatch)
             rows.extend(pa.record_batch(batch).to_pylist())
+        assert decoder.flush() is None
     assert decoder.finish() is None
     assert rows == [{"x": 300, "s": "abc"}] * 2
 
@@ -139,14 +151,28 @@ def test_split_collection(avro_type, first, second, expected):
     decoder.push(start)
     assert decoder.flush() is None
     decoder.push(end)
-    result = pa.record_batch(decoder.finish()).column(0).to_pylist()
-    assert_avro_result(result, [expected], known_failure=[[expected[0], expected[0]]])
+    result = pa.record_batch(decoder.finish())
+    assert result.schema == contiguous.schema
+    assert_avro_result(
+        result.column(0).to_pylist(),
+        [expected],
+        known_failure=[[expected[0], expected[0]]],
+    )
 
 
-def test_schema_changes():
-    store = store_for_pair()
-    store.set(8, LONG)
-    frames = ROW + b"\x00\x00\x00\x00\x08\x02" + ROW
+@pytest.mark.parametrize("mode", ["rabin", "confluent", "apicurio"])
+def test_schema_changes(mode):
+    store = getattr(SchemaStore, mode)()
+    if mode == "rabin":
+        first, second = store.register(PAIR), store.register(LONG)
+        prefix, fmt = b"\xc3\x01", "<Q"
+    else:
+        first, second = 7, 8
+        store.set(first, PAIR)
+        store.set(second, LONG)
+        prefix, fmt = b"\x00", ">I" if mode == "confluent" else ">Q"
+    row = prefix + struct.pack(fmt, first) + ROW[len(HEADER) :]
+    frames = row + prefix + struct.pack(fmt, second) + b"\x02" + row
     decoder = AvroPushDecoder(schema_store=store)
     assert decoder.schema is None
     decoder.push(frames)
@@ -158,17 +184,20 @@ def test_schema_changes():
 
     reader = read_avro_stream(frames, schema_store=store)
     assert pa.schema(reader.schema).names == ["x", "s"]
-    with pytest.raises(Exception, match="Unknown fingerprint.*8"):
+    with pytest.raises(
+        Exception, match=f"fingerprint.*{first}.*{second}.*AvroPushDecoder"
+    ):
         reader.read_all()
 
 
-def test_change_id_same_schema():
+@pytest.mark.parametrize("source", [bytes, BytesIO])
+def test_change_id_same_schema(source):
     store = store_for_pair()
     store.set(8, PAIR)
     frames = ROW + ROW.replace(HEADER, b"\x00\x00\x00\x00\x08")
-    reader = read_avro_stream(frames, schema_store=store, batch_size=1)
+    reader = read_avro_stream(source(frames), schema_store=store, batch_size=1)
     assert reader.read_next_batch().num_rows == 1
-    with pytest.raises(Exception, match="Unknown fingerprint.*8"):
+    with pytest.raises(Exception, match="fingerprint.*7.*8.*AvroPushDecoder"):
         reader.read_next_batch()
 
 
@@ -183,7 +212,10 @@ def test_short_reads_and_view(size):
         file, schema_store=store_for_pair(), strings="view", batch_size=2
     )
     assert file.tell() < len(ROW) * 3
-    batch = pa.record_batch(reader.read_next_batch())
+    assert pa.schema(reader.schema).field("s").type == pa.string_view()
+    with known_avro_error(STREAM_ERROR + BAD_VARINT, when=size == 1):
+        first = reader.read_next_batch()
+    batch = pa.record_batch(first)
     assert file.tell() == len(ROW) * 2
     assert batch.column("s").type == pa.string_view()
     assert batch.to_pylist() == [{"x": 300, "s": "abc"}] * 2
@@ -239,7 +271,7 @@ def test_empty_stream_and_bad_keys():
         read_avro_stream(b"", schema_store=store)
     reader = read_avro_stream(b"", schema_store=store, active_fingerprint=8)
     assert pa.schema(reader.schema).names == ["x"]
-    with pytest.raises(Exception, match="fingerprint"):
+    with pytest.raises(Exception, match="fingerprint.*8.*7.*AvroPushDecoder"):
         read_avro_stream(ROW, schema_store=store, active_fingerprint=8).read_all()
     with pytest.raises(Exception, match="magic"):
         read_avro_stream(b"bad framing", schema_store=store).read_all()
@@ -290,6 +322,16 @@ def test_unknown_key_terminates_reader():
         reader.read_next_batch()
 
 
+def test_unknown_later_id_is_not_a_registered_change():
+    store = store_for_pair()
+    store.set(8, LONG)
+    reader = read_avro_stream(ROW + b"\x00\x00\x00\x00\x09\x02", schema_store=store)
+    store.set(9, LONG)  # The reader uses the original snapshot.
+    with pytest.raises(Exception, match="Unknown fingerprint.*9") as error:
+        reader.read_all()
+    assert "AvroPushDecoder" not in str(error.value)
+
+
 @pytest.mark.parametrize(
     "source",
     [
@@ -310,10 +352,16 @@ def test_large_record(source):
         decoder = AvroPushDecoder(schema_store=store_for_pair())
         for pos in range(0, len(frames), 5000):
             decoder.push(frames[pos : pos + 5000])
-        result = pa.record_batch(decoder.finish())
+        with known_avro_error(ROW_COUNT):
+            batch = decoder.finish()
+        result = pa.record_batch(batch)
     else:
         data = frames if source == "buffer" else BytesIO(frames)
-        result = pa.table(read_avro_stream(data, schema_store=store_for_pair()))
+        reader = read_avro_stream(data, schema_store=store_for_pair())
+        with known_avro_error(
+            STREAM_ERROR + ROW_COUNT, when=source == "file", error_type=pa.ArrowInvalid
+        ):
+            result = pa.table(reader)
     assert result.to_pylist() == table.to_pylist()
 
 
@@ -449,6 +497,32 @@ def test_union_branch_with_logical_null():
         encode(
             pa.table({"x": union}), LONG.replace('"long"', '["null","long","string"]')
         )
+
+
+@pytest.mark.parametrize(
+    "dtype", [pa.int8(), pa.int16(), pa.int32(), pa.uint8(), pa.uint16(), pa.uint32()]
+)
+def test_write_integers_as_long(dtype):
+    signed = pa.types.is_signed_integer(dtype)
+    limit = 1 << (dtype.bit_width - 1 if signed else dtype.bit_width)
+    values = [-limit if signed else 0, 42, limit - 1]
+    data = encode(pa.table({"x": pa.array(values, dtype)}), LONG)
+    store = SchemaStore.confluent()
+    store.set(7, LONG)
+    result = pa.table(read_avro_stream(data, schema_store=store))
+    assert result["x"].type == pa.int64()
+    assert result["x"].to_pylist() == values
+
+
+def test_integer_widening_in_list():
+    schema = LONG.replace('"long"', '{"type":"array","items":"long"}')
+    values = pa.array([[-1, 42]], type=pa.list_(pa.int32()))
+    assert encode(pa.table({"x": values}), schema) == HEADER + b"\x04\x01\x54\x00"
+
+
+def test_integer_narrowing_is_rejected():
+    with pytest.raises(ValueError, match="Incompatible Avro field"):
+        encode(pa.table({"x": [1 << 32]}), LONG.replace('"long"', '"int"'))
 
 
 def test_required_field_checks_logical_nulls():
@@ -672,10 +746,7 @@ def test_map_child_names_are_local_to_arrow():
             "view",
             marks=pytest.mark.xfail(
                 strict=True,
-                raises=pytest.RaisesExc(
-                    pa.ArrowInvalid,
-                    match="expected Utf8View but found Utf8 at column index 0",
-                ),
+                raises=KnownAvroFailure,
                 reason="arrow-avro 60.2 promotes bytes to Utf8 instead of Utf8View",
             ),
         ),
@@ -690,7 +761,17 @@ def test_bytes_to_string_promotion(strings):
         reader_schema=LONG.replace('"long"', '"string"'),
         strings=strings,
     )
-    assert pa.table(reader).to_pydict() == {"x": ["abc"]}
+    expected = pa.string_view() if strings == "view" else pa.string()
+    assert pa.schema(reader.schema).field("x").type == expected
+    with known_avro_error(
+        STREAM_ERROR
+        + "Invalid argument error: column types must match schema types, expected Utf8View but found Utf8 at column index 0",
+        when=strings == "view",
+        error_type=pa.ArrowInvalid,
+    ):
+        result = pa.table(reader)
+    assert result["x"].type == expected
+    assert result.to_pydict() == {"x": ["abc"]}
 
 
 def test_strict_union_order():
@@ -711,6 +792,8 @@ def test_zero_width_datum():
     store = SchemaStore.confluent()
     store.set(7, LONG.replace('"long"', '"null"'))
     result = read_avro_stream(HEADER * 2, schema_store=store).read_all()
+    schema = pa.schema(result.schema)
+    assert schema.names == ["x"] and schema.types == [pa.null()]
     assert_avro_result(result.num_rows, 2, known_failure=1)
 
 

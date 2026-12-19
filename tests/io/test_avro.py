@@ -84,6 +84,19 @@ def test_write_avro_embedded_schema():
         write_avro(table, BytesIO())
 
 
+def test_ocf_embedded_integer_type():
+    field = pa.field("x", pa.int32(), nullable=False)
+    schema = pa.schema([field], metadata={"avro.schema": EVENT})
+    table = pa.table({"x": [0, 42]}, schema=schema)
+    with pytest.raises(ValueError, match="Incompatible Avro field 'x'"):
+        write_avro(table, BytesIO())
+
+    output = BytesIO()
+    int_schema = EVENT.replace('"long"', '"int"')
+    write_avro(table.replace_schema_metadata({"avro.schema": int_schema}), output)
+    assert pa.table(read_avro(output.getvalue())) == table
+
+
 @pytest.mark.xfail(
     strict=True,
     raises=KnownAvroFailure,
@@ -98,9 +111,9 @@ def test_write_avro_embedded_field_order():
     output = BytesIO()
     write_avro(table, output)
     assert_avro_result(
-        pa.table(read_avro(output.getvalue())).to_pydict(),
-        table.to_pydict(),
-        known_failure={"x": [2], "y": [1]},
+        pa.table(read_avro(output.getvalue())),
+        table,
+        known_failure=pa.table({"x": [2], "y": [1]}),
     )
 
 
@@ -255,8 +268,11 @@ def test_write_error_is_not_retried(framed):
 )
 def test_truncated_ocf():
     output = BytesIO()
-    write_avro(pa.table({"x": [1, 2, 3]}), output)
-    reader = read_avro(output.getvalue()[:-1])
+    table = pa.table({"x": [1, 2, 3]})
+    write_avro(table, output)
+    data = output.getvalue()
+    assert pa.table(read_avro(data)) == table
+    reader = read_avro(data[:-1])
     assert_truncated(lambda: next(reader, None), match="(?i)truncated|eof|incomplete")
 
 
@@ -295,14 +311,44 @@ def test_untyped_ocf_field():
         write_avro(pa.table({"x": [None]}), BytesIO())
 
 
-def test_write_zero_field_ocf():
+def write_zero_width_ocf(table):
     output = BytesIO()
-    write_avro(pa.table({"x": [1, 2, 3]}).select([]), output, compression=None)
+    write_avro(table, output, compression=None)
     data = output.getvalue()
     # Three records, zero payload bytes, between the two sync markers.
-    assert b'"fields":[]' in data
     assert data[-18:-16] == b"\x06\x00"
     assert data[-34:-18] == data[-16:]
+    return data
+
+
+def test_write_zero_field_ocf():
+    data = write_zero_width_ocf(pa.table({"x": [1, 2, 3]}).select([]))
+    assert b'"fields":[]' in data
+
+
+@pytest.mark.parametrize(
+    "name, record_type",
+    [("x", "record"), ('"x"', '"record"'), (r'"\u0078"', r'"\u0072ecord"')],
+)
+def test_matching_record_metadata(name, record_type):
+    field = pa.field("x", pa.int64(), nullable=False, metadata={"name": name})
+    schema = pa.schema([field], metadata={"type": record_type})
+    table = pa.table({"x": [42]}, schema=schema)
+    output = BytesIO()
+    write_avro(table, output)
+    assert pa.table(read_avro(output.getvalue())).to_pydict() == {"x": [42]}
+    output = BytesIO()
+    write_avro_stream(table, output, fingerprint_strategy=fingerprint.confluent(7))
+    assert output.getvalue() == b"\x00\x00\x00\x00\x07\x54"
+
+
+def test_conflicting_record_names_and_types():
+    with pytest.raises(ValueError, match="metadata"):
+        write_avro(pa.table({"x": [1]}, metadata={"type": "array"}), BytesIO())
+    for name, value in [("x", "other"), ("true", "true"), ("x", '\u00a0"x"')]:
+        field = pa.field(name, pa.int64(), metadata={"name": value})
+        with pytest.raises(ValueError, match="metadata"):
+            write_avro(pa.table({name: [1]}, schema=pa.schema([field])), BytesIO())
 
 
 @pytest.mark.parametrize("metadata", [{}, {"avro.schema": EVENT}])
@@ -379,11 +425,10 @@ def test_list_item_metadata_is_not_a_record_field():
 )
 def test_zero_width_ocf_block():
     schema = pa.schema([pa.field("x", pa.struct([]), nullable=False)])
-    output = BytesIO()
-    write_avro(pa.table({"x": [{}, {}, {}]}, schema=schema), output)
-    assert_avro_result(
-        read_avro(output.getvalue()).read_all().num_rows, 3, known_failure=0
-    )
+    data = write_zero_width_ocf(pa.table({"x": [{}, {}, {}]}, schema=schema))
+    reader = read_avro(data)
+    assert pa.schema(reader.schema) == schema
+    assert_avro_result(reader.read_all().num_rows, 3, known_failure=0)
 
 
 @pytest.mark.xfail(
@@ -397,7 +442,7 @@ def test_sliced_boolean_child():
     output = BytesIO()
     write_avro(table, output)
     assert_avro_result(
-        pa.table(read_avro(output.getvalue())).to_pydict(),
-        table.to_pydict(),
-        known_failure={"x": [[True, True]]},
+        pa.table(read_avro(output.getvalue())),
+        table,
+        known_failure=pa.table({"x": [[True, True]]}),
     )
