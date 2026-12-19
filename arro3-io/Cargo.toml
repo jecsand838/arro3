@@ -33,6 +33,7 @@ extension-module = ["pyo3/extension-module"]
 
 [dependencies]
 arrow-array = { workspace = true }
+arrow-avro = { workspace = true }
 arrow-buffer = { workspace = true }
 arrow-csv = { workspace = true }
 arrow-ipc = { workspace = true }

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 /// Represents a path `File`, a file-like object `FileLike`, or an in-memory `Buffer`
 #[derive(Debug)]
-pub enum FileReader {
+pub enum FileReader<const REQUIRE_SEEK: bool = true> {
     File(File),
     FileLike(PyFileLikeObject),
     /// Any Python object supporting the buffer protocol, referenced without copying.
@@ -28,7 +28,7 @@ impl FileReader {
     }
 }
 
-impl<'py> FromPyObject<'_, 'py> for FileReader {
+impl<'py, const REQUIRE_SEEK: bool> FromPyObject<'_, 'py> for FileReader<REQUIRE_SEEK> {
     type Error = PyErr;
 
     fn extract(obj: Borrowed<'_, 'py, PyAny>) -> Result<Self, Self::Error> {
@@ -43,14 +43,14 @@ impl<'py> FromPyObject<'_, 'py> for FileReader {
                 obj.as_any().clone(),
                 true,
                 false,
-                true,
+                REQUIRE_SEEK,
                 false,
             )?))
         }
     }
 }
 
-impl Read for FileReader {
+impl<const REQUIRE_SEEK: bool> Read for FileReader<REQUIRE_SEEK> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match self {
             Self::File(f) => f.read(buf),
@@ -135,12 +135,12 @@ impl ChunkReader for FileReader {
 
 /// Represents either a path `File` or a file-like object `FileLike`
 #[derive(Debug)]
-pub enum FileWriter {
+pub enum FileWriter<const REQUIRE_SEEK: bool = true> {
     File(File),
     FileLike(PyFileLikeObject),
 }
 
-impl<'py> FromPyObject<'_, 'py> for FileWriter {
+impl<'py, const REQUIRE_SEEK: bool> FromPyObject<'_, 'py> for FileWriter<REQUIRE_SEEK> {
     type Error = PyErr;
 
     fn extract(obj: Borrowed<'_, 'py, PyAny>) -> Result<Self, Self::Error> {
@@ -153,14 +153,14 @@ impl<'py> FromPyObject<'_, 'py> for FileWriter {
                 obj.as_any().clone(),
                 false,
                 true,
-                true,
+                REQUIRE_SEEK,
                 false,
             )?))
         }
     }
 }
 
-impl Write for FileWriter {
+impl<const REQUIRE_SEEK: bool> Write for FileWriter<REQUIRE_SEEK> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
             Self::File(f) => f.write(buf),

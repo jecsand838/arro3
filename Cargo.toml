@@ -22,6 +22,7 @@ rust-version = "1.75"
 [workspace.dependencies]
 arrow-arith = "60.1"
 arrow-array = { version = "60.1", features = ["ffi"] }
+arrow-avro = { version = "60.2", default-features = false, features = ["deflate", "snappy", "zstd"] }
 arrow-buffer = "60.1"
 arrow-cast = "60.1"
 arrow-csv = "60.1"
