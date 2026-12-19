@@ -9,6 +9,7 @@ use pyo3_arrow::PyRecordBatchReader;
 
 mod files;
 mod schema;
+mod stream;
 
 pub fn register(m: &Bound<PyModule>) -> PyResult<()> {
     let py = m.py();
@@ -19,12 +20,14 @@ pub fn register(m: &Bound<PyModule>) -> PyResult<()> {
         "fingerprint",
         py.get_type::<schema::PyFingerprintStrategy>(),
     )?;
+    avro.add_class::<stream::AvroPushDecoder>()?;
     m.add("avro", &avro)?;
     py.import("sys")?
         .getattr("modules")?
         .set_item("arro3.io.avro", avro)?;
     m.add_wrapped(wrap_pyfunction!(files::read_avro))?;
     m.add_wrapped(wrap_pyfunction!(files::write_avro))?;
+    m.add_wrapped(wrap_pyfunction!(stream::read_avro_stream))?;
     m.add_wrapped(wrap_pyfunction!(files::write_avro_stream))?;
     Ok(())
 }
