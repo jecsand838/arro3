@@ -64,3 +64,27 @@ def test_invalid_schema_does_not_populate_store():
     assert store.fingerprints() == []
     with pytest.raises(ValueError, match="JSON"):
         SchemaStore.rabin().register("{")
+
+
+def test_unresolved_type_does_not_reserve_key():
+    invalid = SCHEMA.replace('"long"', '"Missing"')
+    store = SchemaStore.confluent()
+    with pytest.raises(ValueError, match="Missing"):
+        store.set(7, invalid)
+    store.set(7, SCHEMA)
+    assert store.lookup(7) == SCHEMA
+
+    store = SchemaStore.rabin()
+    with pytest.raises(ValueError, match="Missing"):
+        store.register(invalid)
+    assert store.fingerprints() == []
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="arrow-avro 60.2 fingerprints the empty namespace differently",
+)
+def test_empty_namespace_fingerprint():
+    explicit = SCHEMA.replace('"name":"Event"', '"name":"Event","namespace":""')
+    assert SchemaStore.rabin().register(explicit) == 0x456D753DC726C698

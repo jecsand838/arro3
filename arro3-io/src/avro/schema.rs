@@ -1,12 +1,22 @@
-use std::sync::Arc;
-
+use arrow_avro::reader::ReaderBuilder;
 use arrow_avro::schema::{
     AvroSchema, Fingerprint, FingerprintAlgorithm, FingerprintStrategy, SchemaStore,
 };
-use arrow_schema::ArrowError;
+use arrow_schema::{ArrowError, SchemaRef};
 use pyo3::exceptions::{PyOverflowError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
+
+// Resolve named types with the same reader used for framed data. An ID lets
+// us resolve one schema without calculating a fingerprint or mutating a store.
+pub(super) fn arrow_schema(schema: &AvroSchema) -> Result<SchemaRef, ArrowError> {
+    let mut store = SchemaStore::new_with_type(FingerprintAlgorithm::Id);
+    store.set(Fingerprint::Id(0), schema.clone())?;
+    let decoder = ReaderBuilder::new()
+        .with_writer_schema_store(store)
+        .build_decoder()?;
+    Ok(decoder.schema())
+}
 
 fn value_error(error: ArrowError) -> PyErr {
     PyValueError::new_err(error.to_string())
@@ -37,17 +47,16 @@ pub(super) fn wire_key(
 }
 
 /// A collection of Avro writer schemas for one framing format.
-#[derive(Clone)]
 #[pyclass(name = "SchemaStore", module = "arro3.io.avro")]
 pub struct PySchemaStore {
-    pub(super) inner: Arc<SchemaStore>,
+    pub(super) inner: SchemaStore,
     pub(super) algorithm: FingerprintAlgorithm,
 }
 
 impl PySchemaStore {
     fn new(algorithm: FingerprintAlgorithm) -> Self {
         Self {
-            inner: Arc::new(SchemaStore::new_with_type(algorithm)),
+            inner: SchemaStore::new_with_type(algorithm),
             algorithm,
         }
     }
@@ -104,21 +113,15 @@ impl PySchemaStore {
     fn set(&mut self, key: &Bound<'_, PyAny>, schema_json: String) -> PyResult<()> {
         let key = self.key(key)?;
         let schema = AvroSchema::new(schema_json);
-        // SchemaStore::set stores the JSON verbatim without parsing it.
-        schema
-            .fingerprint(FingerprintAlgorithm::Rabin)
-            .map_err(value_error)?;
-        Arc::make_mut(&mut self.inner)
-            .set(key, schema)
-            .map_err(value_error)?;
+        arrow_schema(&schema).map_err(value_error)?;
+        self.inner.set(key, schema).map_err(value_error)?;
         Ok(())
     }
 
     fn register(&mut self, schema_json: String) -> PyResult<u64> {
-        Arc::make_mut(&mut self.inner)
-            .register(AvroSchema::new(schema_json))
-            .map(number)
-            .map_err(value_error)
+        let schema = AvroSchema::new(schema_json);
+        arrow_schema(&schema).map_err(value_error)?;
+        self.inner.register(schema).map(number).map_err(value_error)
     }
 
     fn lookup(&self, key: &Bound<'_, PyAny>) -> PyResult<Option<&str>> {

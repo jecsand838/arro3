@@ -51,44 +51,28 @@ fn export_reader(
     PyRecordBatchReader::new(Box::new(reader)).into()
 }
 
-struct ReadOptions {
-    reader_schema: Option<AvroSchema>,
-    batch_size: usize,
-    utf8_view: bool,
+fn reader_builder(
+    reader_schema: Option<String>,
+    batch_size: Option<usize>,
+    strings: &str,
     strict: bool,
-}
-
-impl ReadOptions {
-    fn new(
-        reader_schema: Option<String>,
-        batch_size: Option<usize>,
-        strings: &str,
-        strict: bool,
-    ) -> PyResult<Self> {
-        if batch_size == Some(0) {
+) -> PyResult<ReaderBuilder> {
+    let utf8_view = match strings {
+        "owned" => false,
+        "view" => true,
+        _ => return Err(PyValueError::new_err("strings must be 'owned' or 'view'")),
+    };
+    let mut builder = ReaderBuilder::new()
+        .with_utf8_view(utf8_view)
+        .with_strict_mode(strict);
+    if let Some(size) = batch_size {
+        if size == 0 {
             return Err(PyValueError::new_err("batch_size must be positive"));
         }
-        let utf8_view = match strings {
-            "owned" => false,
-            "view" => true,
-            _ => return Err(PyValueError::new_err("strings must be 'owned' or 'view'")),
-        };
-        Ok(Self {
-            reader_schema: reader_schema.map(AvroSchema::new),
-            batch_size: batch_size.unwrap_or(1024),
-            utf8_view,
-            strict,
-        })
+        builder = builder.with_batch_size(size);
     }
-
-    fn builder(&self) -> ReaderBuilder {
-        let mut builder = ReaderBuilder::new()
-            .with_utf8_view(self.utf8_view)
-            .with_strict_mode(self.strict)
-            .with_batch_size(self.batch_size);
-        if let Some(schema) = &self.reader_schema {
-            builder = builder.with_reader_schema(schema.clone());
-        }
-        builder
+    if let Some(json) = reader_schema {
+        builder = builder.with_reader_schema(AvroSchema::new(json));
     }
+    Ok(builder)
 }

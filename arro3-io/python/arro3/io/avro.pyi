@@ -10,7 +10,9 @@ class SchemaStore:
     integers, decimal or `0x` strings, or bytes in wire order. Rabin fingerprints
     use little-endian bytes and registry IDs use big-endian bytes.
 
-    Readers and push decoders take a snapshot of the store when created.
+    Schemas must describe records that the Avro reader can resolve. A failed
+    registration leaves the store unchanged. Readers and push decoders take
+    a snapshot of the store when created.
     """
 
     @staticmethod
@@ -60,8 +62,12 @@ class AvroPushDecoder:
 
     Call `flush()` until it returns `None` after each push to drain buffered
     input. Each batch contains records with one writer fingerprint or ID.
-    At the end of the stream, call `finish()` until it returns `None` to check
-    for a truncated record. Create a new decoder after a decoding error.
+    At the end of the stream, call `finish()` until it returns `None`.
+    Create a new decoder after a decoding error.
+
+    With arrow-avro 60.2, pass whole frames when possible. Splitting a
+    record body across calls can cause a decoding error. A final prefix
+    with no body can go undetected.
     """
 
     def __init__(
@@ -77,14 +83,15 @@ class AvroPushDecoder:
         """Configure decoding as for [read_avro_stream][arro3.io.read_avro_stream].
 
         Here `active_fingerprint` selects the initial schema. Any frame can select
-        a different schema in the store.
+        a different schema in the store. If supplied, `reader_schema` must
+        resolve against every writer schema in the store.
         """
     def push(self, data: Buffer) -> int:
-        """Accept a chunk and return its byte length. The decoder retains partial frames."""
+        """Accept a chunk and return its byte length. You can reuse the input buffer."""
     def flush(self) -> core.RecordBatch | None:
         """Return up to one batch of complete records, or `None` if more input is needed."""
     def finish(self) -> core.RecordBatch | None:
-        """Drain one batch at end of input, raising an error for incomplete data."""
+        """Drain one batch at end of input. Unconsumed trailing bytes raise an error."""
     @property
     def schema(self) -> core.Schema | None:
         """The current Arrow schema or `None` until a writer schema is selected."""

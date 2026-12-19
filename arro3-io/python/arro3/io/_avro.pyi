@@ -53,7 +53,9 @@ def read_avro_stream(
     """Read framed Avro records with one writer fingerprint or ID.
 
     The reader raises an error if the key changes. For streams with multiple keys,
-    use [AvroPushDecoder][arro3.io.avro.AvroPushDecoder].
+    use [AvroPushDecoder][arro3.io.avro.AvroPushDecoder]. With arrow-avro
+    60.2 a record split across file reads can fail to decode. Keep input
+    buffers unchanged until the reader is exhausted.
 
     Args:
         file: Input path, binary file object or buffer.
@@ -81,8 +83,9 @@ def write_avro_stream(
         file: Output path or binary file object.
         fingerprint_strategy: Choose `fingerprint.rabin()`, `fingerprint.confluent(id)`
             or `fingerprint.apicurio(id64)` from `arro3.io.avro`.
-        writer_schema: Avro record schema JSON matching the input fields. Required
-            fields must have no nulls. Declare nullable nested fields in both
-            schemas. If omitted, use the Arrow schema's `avro.schema` metadata
-            or derive a schema from Arrow.
+        writer_schema: Avro record schema JSON matching the input fields.
+            If omitted, use the Arrow schema's `avro.schema` metadata or derive
+            a schema from Arrow. Required fields must have no nulls. Declare
+            nullable nested fields in both schemas. For string UUIDs, use a
+            16-byte fixed binary field with `logicalType` metadata set to `uuid`.
     """
