@@ -20,9 +20,15 @@ reader = read_avro(output.getvalue(), batch_size=2)
 assert reader.read_all()["x"].to_pylist() == [1, None, 3]
 ```
 
-The OCF writer derives the Avro schema from the Arrow fields. Use unique Avro
-field names, and give all-null columns a concrete type such as `DataType.int64()`.
-Avro has fewer numeric types than Arrow, so a round trip can widen a type.
+The OCF writer passes the Arrow schema's `avro.schema` metadata to `arrow-avro`
+when present. Otherwise it derives the schema from the Arrow fields. Use unique
+Avro field names and give all-null columns a concrete type such as
+`DataType.int64()`. A round trip can widen a numeric type.
+
+**OCF data integrity warning for arrow-avro 60.2.** The native writer uses
+embedded JSON for the data but derives the file header from the Arrow fields.
+Differences in field order or nullability can silently swap values or make the
+file unreadable. A reader can stall on a mismatched header.
 
 ::: arro3.io.read_avro
 ::: arro3.io.write_avro
@@ -43,7 +49,10 @@ native reader can resolve each record before saving it.
 A registry ID sets the prefix on each record. Pass the registered JSON as
 `writer_schema` so that the encoding matches the schema stored under that ID.
 For SOE, pass the same JSON to `store.register` and `write_avro_stream` so
-the record name and fingerprint agree. The example uses a Confluent ID of 7.
+the record name and fingerprint agree. For unions, keep branches in the same
+order and use the full Avro names of named branches as Arrow child names.
+Null values in a dense union must select the null branch.
+The example uses a Confluent ID of 7.
 
 ```python
 from io import BytesIO
@@ -110,14 +119,21 @@ while (batch := decoder.finish()) is not None:
 
 ## Known limitations in `arrow-avro` 60.2
 
-- A frame split inside a variable-length integer or after an earlier field
-  can fail to decode. This affects file reads as well as calls to `push`.
+- Splitting a frame across file reads or calls to `push` can silently duplicate
+  array elements or map entries. Other splits can cause decoding errors.
   Pass whole frames or a contiguous input buffer when available.
 - A trailing frame prefix with no body or an incomplete final OCF block
   can appear to be a clean end of input. Records whose entire encoding
   occupies zero bytes can be lost.
 - Sliced Boolean children of lists and maps can be written with incorrect
-  values. Fixed UUIDs can be written as strings.
+  values. Nested nullable run-end encoded values can acquire an extra union tag.
+  In a nested union, a null selected from an integer branch can become zero.
+- An Arrow field tagged `logicalType=uuid` can produce a string even under a
+  fixed UUID schema. Quoted UUID metadata can produce a string header with a
+  binary payload. Avoid custom Avro properties named `avro.name` because
+  the reader uses that key to identify named types such as fixed UUIDs.
+- Avro writes can discard submicrosecond precision in Arrow `time64[ns]`
+  values and return Arrow durations as integers.
 - An explicit empty namespace can change an SOE fingerprint. Generated
   record names can be invalid or repeated when derived from Arrow metadata.
 - Use `strings="owned"` for schema evolution from Avro bytes to strings.

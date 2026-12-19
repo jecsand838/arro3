@@ -1,10 +1,14 @@
+import struct
+import sysconfig
 from io import BytesIO
 
 import pyarrow as pa
 import pytest
-from arro3.core import RecordBatch, RecordBatchReader
+from arro3.core import RecordBatch, RecordBatchReader, Table
 from arro3.io import read_avro_stream, write_avro_stream
 from arro3.io.avro import AvroPushDecoder, SchemaStore, fingerprint
+
+from .avro_helpers import KnownAvroFailure, assert_avro_result, assert_truncated
 
 LONG = '{"type":"record","name":"Event","fields":[{"name":"x","type":"long"}]}'
 PAIR = '{"type":"record","name":"Event","fields":[{"name":"x","type":"long"},{"name":"s","type":"string"}]}'
@@ -66,19 +70,31 @@ def test_framed_round_trip(mode, key):
     assert decoder.finish() is None
 
 
-SPLIT_BODY = pytest.mark.xfail(
+SPLIT_VARINT = pytest.mark.xfail(
     strict=True,
-    reason="arrow-avro 60.2 rejects split varints or retains partial columns",
+    raises=pytest.RaisesExc(Exception, match="Parser error: bad varint$"),
+    reason="arrow-avro 60.2 rejects split varints",
+)
+PARTIAL_ROW = pytest.mark.xfail(
+    strict=True,
+    raises=pytest.RaisesExc(
+        Exception,
+        match="all columns in a record batch must have the specified row count$",
+    ),
+    reason="arrow-avro 60.2 retains partially decoded columns",
 )
 
 
-@pytest.mark.parametrize(
-    "i",
-    [
-        pytest.param(i, marks=SPLIT_BODY) if i % len(ROW) > len(HEADER) else i
-        for i in range(2 * len(ROW) + 1)
-    ],
-)
+def split_case(i):
+    offset = i % len(ROW) - len(HEADER)
+    if offset in (1, 2):  # In the long or just before the string length.
+        return pytest.param(i, marks=SPLIT_VARINT)
+    if offset > 2:
+        return pytest.param(i, marks=PARTIAL_ROW)
+    return i
+
+
+@pytest.mark.parametrize("i", [split_case(i) for i in range(2 * len(ROW) + 1)])
 def test_push_every_split(i):
     frames = ROW * 2
     decoder = AvroPushDecoder(schema_store=store_for_pair())
@@ -90,6 +106,40 @@ def test_push_every_split(i):
             rows.extend(pa.record_batch(batch).to_pylist())
     assert decoder.finish() is None
     assert rows == [{"x": 300, "s": "abc"}] * 2
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=KnownAvroFailure,
+    reason="arrow-avro 60.2 duplicates the first item of a split collection",
+)
+@pytest.mark.parametrize(
+    "avro_type, first, second, expected",
+    [
+        ('{"type":"array","items":"float"}', struct.pack("<f", 10), b"", [10.0, 20.0]),
+        (
+            '{"type":"map","values":"float"}',
+            b"\x02a" + struct.pack("<f", 10) + b"\x02",
+            b"b",
+            [("a", 10.0), ("b", 20.0)],
+        ),
+    ],
+    ids=["array", "map"],
+)
+def test_split_collection(avro_type, first, second, expected):
+    store = SchemaStore.confluent()
+    store.set(7, LONG.replace('"long"', avro_type))
+    start = HEADER + b"\x04" + first
+    end = second + struct.pack("<f", 20) + b"\x00"
+    contiguous = pa.table(read_avro_stream(start + end, schema_store=store))
+    assert contiguous["x"].to_pylist() == [expected]
+
+    decoder = AvroPushDecoder(schema_store=store)
+    decoder.push(start)
+    assert decoder.flush() is None
+    decoder.push(end)
+    result = pa.record_batch(decoder.finish()).column(0).to_pylist()
+    assert_avro_result(result, [expected], known_failure=[[expected[0], expected[0]]])
 
 
 def test_schema_changes():
@@ -121,7 +171,7 @@ def test_change_id_same_schema():
         reader.read_next_batch()
 
 
-@pytest.mark.parametrize("size", [len(ROW), pytest.param(1, marks=SPLIT_BODY)])
+@pytest.mark.parametrize("size", [len(ROW), pytest.param(1, marks=SPLIT_VARINT)])
 def test_short_reads_and_view(size):
     class SlowFile(BytesIO):
         def read(self, n=-1):
@@ -157,7 +207,8 @@ def test_reader_schema_and_snapshot():
             len(HEADER),
             marks=pytest.mark.xfail(
                 strict=True,
-                reason="arrow-avro 60.2 consumes a complete prefix without its body",
+                raises=KnownAvroFailure,
+                reason="arrow-avro 60.2 exposes no end-of-input check for a prefix without a body",
             ),
         ),
         *range(len(HEADER) + 1, len(ROW)),
@@ -176,8 +227,7 @@ def test_truncated_frame(size, push):
         reader = read_avro_stream(frames, schema_store=store, batch_size=1)
         assert reader.read_next_batch().num_rows == 1
         finish = reader.read_all
-    with pytest.raises(Exception, match="Truncated|bad varint"):
-        finish()
+    assert_truncated(finish, match="Truncated|bad varint")
 
 
 def test_empty_stream_and_bad_keys():
@@ -212,8 +262,8 @@ def test_unknown_key_terminates_reader():
     "source",
     [
         "buffer",
-        pytest.param("file", marks=SPLIT_BODY),
-        pytest.param("push", marks=SPLIT_BODY),
+        pytest.param("file", marks=PARTIAL_ROW),
+        pytest.param("push", marks=PARTIAL_ROW),
     ],
 )
 def test_large_record(source):
@@ -306,6 +356,29 @@ def test_union_reader_as_writer_input():
     assert encode(read_avro_stream(data, schema_store=store), schema) == data
 
 
+@pytest.mark.parametrize(
+    "branch, payload",
+    [
+        ('"type":"record","fields":[{"name":"v","type":"long"}]', b"\x02"),
+        ('"type":"fixed","size":2', b"ab"),
+        ('"type":"enum","symbols":["one","two"]', b"\x00"),
+    ],
+)
+def test_named_union_branch_order(branch, payload):
+    credit = f'{{"name":"Entry","namespace":"credit",{branch}}}'
+    debit = f'{{"name":"Entry","namespace":"debit",{branch}}}'
+    schema = LONG.replace('"long"', f"[{credit},{debit}]")
+    store = SchemaStore.confluent()
+    store.set(7, schema)
+    data = HEADER + b"\x00" + payload
+    table = pa.table(read_avro_stream(data, schema_store=store))
+    assert encode(table, schema) == data
+
+    swapped = LONG.replace('"long"', f"[{debit},{credit}]")
+    with pytest.raises(ValueError, match="Incompatible Avro field 'x'"):
+        encode(table, swapped)
+
+
 def test_dictionary_as_enum():
     schema = LONG.replace(
         '"long"', '{"type":"enum","name":"Color","symbols":["red","green"]}'
@@ -323,17 +396,22 @@ def test_explicit_schema_ignores_unrelated_arrow_metadata():
 def test_uuid_and_fixed_have_distinct_encodings():
     string_uuid = LONG.replace('"long"', '{"type":"string","logicalType":"uuid"}')
     fixed = LONG.replace('"long"', '{"type":"fixed","name":"Id","size":16}')
+    fixed_uuid = fixed.replace('"size":16', '"size":16,"logicalType":"uuid"')
     value = bytes(range(16))
     plain = pa.table({"x": pa.array([value], type=pa.binary(16))})
     field = pa.field("x", pa.binary(16), metadata={"logicalType": "uuid"})
     tagged = pa.table({"x": [value]}, schema=pa.schema([field]))
     assert encode(plain, fixed) == HEADER + value
+    assert encode(plain, fixed_uuid) == HEADER + value
     assert (
         encode(tagged, string_uuid)
         == HEADER + b"\x48" + b"00010203-0405-0607-0809-0a0b0c0d0e0f"
     )
     with pytest.raises(ValueError, match="x"):
         encode(plain, string_uuid)
+    # A custom string property does not make the type an Avro fixed.
+    with pytest.raises(ValueError, match="Incompatible Avro field 'x'"):
+        encode(plain, string_uuid.replace('"uuid"', '"uuid","avro.name":"Fake"'))
     with pytest.raises(ValueError, match="x"):
         encode(tagged, fixed)
 
@@ -424,6 +502,21 @@ def test_temporal_writer_types(arrow_type, avro_type, encoded):
     assert encode(table, schema) == HEADER + encoded
 
 
+@pytest.mark.skipif(
+    sysconfig.get_config_var("Py_GIL_DISABLED"), reason="nanoarrow enables the GIL"
+)
+def test_avro_duration_intervals():
+    import nanoarrow as na
+
+    schema = LONG.replace(
+        '"long"', '{"type":"fixed","name":"Span","size":12,"logicalType":"duration"}'
+    )
+    months = Table({"x": na.Array([2], na.interval_months())})
+    days = Table({"x": na.Array([(3, 4)], na.interval_day_time())})
+    assert encode(months, schema) == HEADER + b"\x02" + bytes(11)
+    assert encode(days, schema) == HEADER + bytes(4) + b"\x03\0\0\0\x04\0\0\0"
+
+
 def test_explicit_null_field():
     schema = PAIR.replace('"long"', '"null"')
     table = pa.table({"x": pa.nulls(1), "s": ["abc"]})
@@ -459,7 +552,10 @@ def test_map_child_names_are_local_to_arrow():
             "view",
             marks=pytest.mark.xfail(
                 strict=True,
-                raises=pa.ArrowInvalid,
+                raises=pytest.RaisesExc(
+                    pa.ArrowInvalid,
+                    match="expected Utf8View but found Utf8 at column index 0",
+                ),
                 reason="arrow-avro 60.2 promotes bytes to Utf8 instead of Utf8View",
             ),
         ),
@@ -488,18 +584,19 @@ def test_strict_union_order():
 
 @pytest.mark.xfail(
     strict=True,
-    raises=AssertionError,
+    raises=KnownAvroFailure,
     reason="arrow-avro 60.2 drops a final zero-byte datum",
 )
 def test_zero_width_datum():
     store = SchemaStore.confluent()
     store.set(7, LONG.replace('"long"', '"null"'))
-    assert read_avro_stream(HEADER * 2, schema_store=store).read_all().num_rows == 2
+    result = read_avro_stream(HEADER * 2, schema_store=store).read_all()
+    assert_avro_result(result.num_rows, 2, known_failure=1)
 
 
 @pytest.mark.xfail(
     strict=True,
-    raises=AssertionError,
+    raises=KnownAvroFailure,
     reason="arrow-avro 60.2 encodes fixed UUIDs as strings",
 )
 def test_fixed_uuid_encoding():
@@ -509,4 +606,8 @@ def test_fixed_uuid_encoding():
     value = bytes(range(16))
     field = pa.field("x", pa.binary(16), metadata={"logicalType": "uuid"})
     table = pa.table({"x": [value]}, schema=pa.schema([field]))
-    assert encode(table, schema) == HEADER + value
+    assert_avro_result(
+        encode(table, schema),
+        HEADER + value,
+        known_failure=HEADER + b"\x4800010203-0405-0607-0809-0a0b0c0d0e0f",
+    )

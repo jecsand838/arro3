@@ -66,8 +66,8 @@ class AvroPushDecoder:
     Create a new decoder after a decoding error.
 
     With arrow-avro 60.2, pass whole frames when possible. Splitting a
-    record body across calls can cause a decoding error. A final prefix
-    with no body can go undetected.
+    record body across calls can cause a decoding error or silently duplicate
+    array elements or map entries. A final prefix with no body can go undetected.
     """
 
     def __init__(

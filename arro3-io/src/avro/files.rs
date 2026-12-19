@@ -1,12 +1,12 @@
 use std::collections::HashSet;
 use std::io::{BufReader, BufWriter};
 
-use arrow_array::RecordBatchReader;
+use arrow_array::{cast::AsArray, Array, RecordBatchReader};
 use arrow_avro::compression::CompressionCodec;
-use arrow_avro::schema::{AvroSchema, SCHEMA_METADATA_KEY};
+use arrow_avro::schema::{AvroSchema, AVRO_NAME_METADATA_KEY, SCHEMA_METADATA_KEY};
 use arrow_avro::writer::format::{AvroFormat, AvroOcfFormat, AvroSoeFormat};
 use arrow_avro::writer::WriterBuilder;
-use arrow_schema::{ArrowError, DataType, Field, Fields, Schema, SchemaRef};
+use arrow_schema::{ArrowError, DataType, Field, Fields, Schema};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3_arrow::error::PyArrowResult;
@@ -32,6 +32,19 @@ pub fn read_avro(
     Ok(export_reader(reader.schema(), move || reader.next()))
 }
 
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.as_bytes()[0].is_ascii_digit()
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn named_type(field: &Field) -> bool {
+    field
+        .metadata()
+        .get(AVRO_NAME_METADATA_KEY)
+        .is_some_and(|name| name.split('.').all(valid_name))
+}
+
 // Avro resolves fields by name. Ambiguous names and metadata that overwrites
 // a generated field definition can silently change which values get written.
 fn check_fields(fields: &Fields, derive: bool) -> PyResult<()> {
@@ -46,11 +59,7 @@ fn check_fields(fields: &Fields, derive: bool) -> PyResult<()> {
             )));
         }
         let name = field.name();
-        if name.is_empty()
-            || name.as_bytes()[0].is_ascii_digit()
-            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            || !names.insert(name)
-        {
+        if !valid_name(name) || !names.insert(name) {
             return Err(PyValueError::new_err(format!(
                 "Invalid or duplicate Avro field name '{name}'"
             )));
@@ -82,6 +91,8 @@ fn check_children(field: &Field, derive: bool) -> PyResult<()> {
         | RunEndEncoded(_, item) => check_children(item, derive),
         Union(fields, _) => fields
             .iter()
+            // A null branch already represents nullability in the union.
+            .filter(|(_, child)| !child.data_type().is_null())
             .try_for_each(|(_, child)| check_children(child, derive)),
         Null if derive && field.is_nullable() => Err(PyValueError::new_err(
             "Cast Null columns to a concrete type before writing Avro",
@@ -90,17 +101,10 @@ fn check_children(field: &Field, derive: bool) -> PyResult<()> {
     }
 }
 
-fn checked_schema(schema: SchemaRef, derive: bool) -> PyResult<Schema> {
-    check_fields(schema.fields(), derive)?;
-    if derive && (schema.metadata.contains_key("fields") || schema.metadata.contains_key("type")) {
-        return Err(PyValueError::new_err(
-            "Schema metadata conflicts with the Avro record definition",
-        ));
-    }
-    Ok(schema.as_ref().clone())
-}
-
 /// Write Arrow data to an Avro Object Container File.
+///
+/// In arrow-avro 60.2 an embedded avro.schema with a different field order
+/// or nullability from the Arrow fields can corrupt the output.
 #[pyfunction]
 #[pyo3(signature = (data, file, *, compression="deflate"))]
 pub fn write_avro(
@@ -118,15 +122,13 @@ pub fn write_avro(
         }
     };
     let reader = data.into_reader()?;
-    let mut schema = checked_schema(reader.schema(), true)?;
+    let schema = reader.schema();
     if schema.fields().is_empty() {
         return Err(PyValueError::new_err("OCF output requires at least one field").into());
     }
-    // arrow-avro derives the OCF header from Arrow fields. Use the same schema
-    // for the encoder even if the input carries an earlier Avro schema.
-    schema.metadata.remove(SCHEMA_METADATA_KEY);
-    let builder = WriterBuilder::new(schema).with_compression(codec);
-    write_batches::<AvroOcfFormat>(file, reader, builder, &[])
+    let null_checks = check_schema(&schema, true)?;
+    let builder = WriterBuilder::new(schema.as_ref().clone()).with_compression(codec);
+    write_batches::<AvroOcfFormat>(file, reader, builder, &null_checks)
 }
 
 /// Write one Avro frame per Arrow row.
@@ -139,20 +141,41 @@ pub fn write_avro_stream(
     writer_schema: Option<String>,
 ) -> PyArrowResult<()> {
     let reader = data.into_reader()?;
-    let input = reader.schema();
-    let json = writer_schema.or_else(|| input.metadata.get(SCHEMA_METADATA_KEY).cloned());
-    let mut schema = checked_schema(input, json.is_none())?;
-    let mut required = Vec::new();
-    if let Some(json) = json {
-        let writer = AvroSchema::new(json);
-        let expected = arrow_schema(&writer)?;
+    let mut schema = reader.schema().as_ref().clone();
+    if let Some(json) = writer_schema {
+        schema.metadata.insert(SCHEMA_METADATA_KEY, json);
+    }
+    let null_checks = check_schema(&schema, !schema.metadata.contains_key(SCHEMA_METADATA_KEY))?;
+    let builder = WriterBuilder::new(schema).with_fingerprint_strategy(fingerprint_strategy.0);
+    write_batches::<AvroSoeFormat>(file, reader, builder, &null_checks)
+}
 
-        if expected.fields().len() != schema.fields().len() {
-            return Err(PyValueError::new_err("Avro and Arrow fields must match").into());
-        }
-        for (i, actual) in schema.fields().iter().enumerate() {
+// Collect top-level columns whose nullability must be checked against the data.
+fn check_schema(schema: &Schema, derive: bool) -> PyArrowResult<Vec<usize>> {
+    check_fields(schema.fields(), derive)?;
+    if derive && (schema.metadata.contains_key("fields") || schema.metadata.contains_key("type")) {
+        return Err(PyValueError::new_err(
+            "Schema metadata conflicts with the Avro record definition",
+        )
+        .into());
+    }
+    let expected = schema
+        .metadata
+        .get(SCHEMA_METADATA_KEY)
+        .map(|json| arrow_schema(&AvroSchema::new(json.clone())))
+        .transpose()?;
+    if expected
+        .as_ref()
+        .is_some_and(|s| s.fields().len() != schema.fields().len())
+    {
+        return Err(PyValueError::new_err("Avro and Arrow fields must match").into());
+    }
+    let mut null_checks = Vec::new();
+    for (i, actual) in schema.fields().iter().enumerate() {
+        let mut check = matches!(actual.data_type(), DataType::Union(..));
+        if let Some(expected) = &expected {
             let field = expected.field_with_name(actual.name())?;
-            if !compatible_type(field, actual) {
+            if !compatible_type(field, actual, true) {
                 return Err(PyValueError::new_err(format!(
                     "Incompatible Avro field '{}' for Arrow type {}",
                     field.name(),
@@ -160,28 +183,30 @@ pub fn write_avro_stream(
                 ))
                 .into());
             }
-            if !field.is_nullable() && !field.data_type().is_null() {
-                required.push(i);
-            }
+            check |= !field.is_nullable() && !field.data_type().is_null();
         }
-        schema
-            .metadata
-            .insert(SCHEMA_METADATA_KEY, writer.json_string);
+        if check {
+            null_checks.push(i);
+        }
     }
-    let builder = WriterBuilder::new(schema).with_fingerprint_strategy(fingerprint_strategy.0);
-    write_batches::<AvroSoeFormat>(file, reader, builder, &required)
+    Ok(null_checks)
 }
 
 // Compare the original Arrow fields. Deriving Avro from them first loses
 // dictionary encodings and can change union branches and their metadata.
-fn compatible_type(expected: &Field, actual: &Field) -> bool {
+fn compatible_type(expected: &Field, actual: &Field, check_values: bool) -> bool {
     use arrow_schema::TimeUnit::{Microsecond, Millisecond, Nanosecond, Second};
     use DataType::*;
-    let child = |a: &Field, b: &Field| {
-        (a.is_nullable() || a.data_type().is_null() || !b.is_nullable()) && compatible_type(a, b)
-    };
+    if !check_values
+        && actual.is_nullable()
+        && !expected.is_nullable()
+        && !expected.data_type().is_null()
+    {
+        return false;
+    }
+    let child = |a: &Field, b: &Field| compatible_type(a, b, false);
     match (expected.data_type(), actual.data_type()) {
-        (_, RunEndEncoded(_, values)) => compatible_type(expected, values),
+        (_, RunEndEncoded(_, values)) => compatible_type(expected, values, check_values),
         (Struct(a), Struct(b)) => {
             a.len() == b.len()
                 && b.iter()
@@ -202,11 +227,21 @@ fn compatible_type(expected: &Field, actual: &Field) -> bool {
         (Union(a, mode), Union(b, other)) => {
             mode == other
                 && a.len() == b.len()
-                && a.iter().zip(b.iter()).all(|((_, a), (_, b))| child(a, b))
+                && a.iter().zip(b.iter()).all(|((_, a), (_, b))| {
+                    // Named Avro branches use their full name as the Arrow child name.
+                    (!named_type(a) || a.name() == b.name()) && compatible_type(a, b, check_values)
+                })
         }
         (FixedSizeBinary(a), FixedSizeBinary(b)) => {
             let uuid = |f: &Field| f.metadata().get("logicalType").is_some_and(|t| t == "uuid");
-            a == b && uuid(expected) == uuid(actual)
+            // Both fixed and string UUIDs resolve to FixedSizeBinary(16).
+            // Only the named fixed type accepts untagged binary values.
+            a == b
+                && if uuid(actual) {
+                    uuid(expected)
+                } else {
+                    !uuid(expected) || named_type(expected)
+                }
         }
         (Utf8, ty) => ty.is_string(),
         (Timestamp(unit, tz), Timestamp(other, zone)) => {
@@ -214,7 +249,8 @@ fn compatible_type(expected: &Field, actual: &Field) -> bool {
                 && (unit == other || matches!((unit, other), (Millisecond, Second)))
         }
         (Decimal128(p, s), Decimal256(q, t)) => p == q && s == t,
-        (Time32(Millisecond), Time32(Second))
+        (Interval(_), Interval(_))
+        | (Time32(Millisecond), Time32(Second))
         | (Time64(Microsecond), Time64(Nanosecond))
         | (Timestamp(Millisecond, None), Date64)
         | (Binary, LargeBinary | BinaryView)
@@ -225,11 +261,31 @@ fn compatible_type(expected: &Field, actual: &Field) -> bool {
     }
 }
 
+fn check_nulls(column: &dyn Array, name: &str) -> Result<(), ArrowError> {
+    if let Some(union) = column.as_union_opt() {
+        // Only selected values matter, especially for sliced dense unions.
+        if let Some(nulls) = union.logical_nulls() {
+            for (&id, valid) in union.type_ids().iter().zip(nulls.iter()) {
+                if !valid && !union.child(id).data_type().is_null() {
+                    return Err(ArrowError::InvalidArgumentError(format!(
+                        "Null values in '{name}' must use the Avro null branch"
+                    )));
+                }
+            }
+        }
+    } else if column.logical_null_count() > 0 {
+        return Err(ArrowError::InvalidArgumentError(format!(
+            "Required Avro field '{name}' contains nulls"
+        )));
+    }
+    Ok(())
+}
+
 fn write_batches<F: AvroFormat>(
     file: &Bound<PyAny>,
     reader: Box<dyn RecordBatchReader + Send>,
     builder: WriterBuilder,
-    required: &[usize],
+    null_checks: &[usize],
 ) -> PyArrowResult<()> {
     if file.is_instance(&file.py().import("io")?.getattr("TextIOBase")?)? {
         return Err(PyTypeError::new_err("Avro output requires a binary stream").into());
@@ -239,16 +295,8 @@ fn write_batches<F: AvroFormat>(
         let mut writer = builder.build::<_, F>(sink)?;
         for batch in reader {
             let batch = batch?;
-            if batch.num_rows() == 0 {
-                continue;
-            }
-            for &i in required {
-                if batch.column(i).logical_null_count() > 0 {
-                    return Err(ArrowError::InvalidArgumentError(format!(
-                        "Required Avro field '{}' contains nulls",
-                        batch.schema().field(i).name()
-                    )));
-                }
+            for &i in null_checks {
+                check_nulls(batch.column(i).as_ref(), batch.schema_ref().field(i).name())?;
             }
             writer.write(&batch)?;
         }

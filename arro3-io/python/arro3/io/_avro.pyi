@@ -32,7 +32,11 @@ def write_avro(
     *,
     compression: Literal["none", "deflate", "snappy", "zstd"] | None = "deflate",
 ) -> None:
-    """Write an Avro Object Container File using a schema derived from Arrow.
+    """Write an Avro Object Container File.
+
+    Uses the Arrow schema's `avro.schema` metadata when present, otherwise
+    derives the schema from Arrow. With arrow-avro 60.2 the header is always
+    derived. Different field orders or nullability can corrupt the output.
 
     Args:
         data: Arrow table, record batch or record batch reader to write.
@@ -54,8 +58,9 @@ def read_avro_stream(
 
     The reader raises an error if the key changes. For streams with multiple keys,
     use [AvroPushDecoder][arro3.io.avro.AvroPushDecoder]. With arrow-avro
-    60.2 a record split across file reads can fail to decode. Keep input
-    buffers unchanged until the reader is exhausted.
+    60.2 a record split across file reads can fail to decode or silently
+    duplicate array elements or map entries. Keep input buffers unchanged
+    until the reader is exhausted.
 
     Args:
         file: Input path, binary file object or buffer.
@@ -86,6 +91,7 @@ def write_avro_stream(
         writer_schema: Avro record schema JSON matching the input fields.
             If omitted, use the Arrow schema's `avro.schema` metadata or derive
             a schema from Arrow. Required fields must have no nulls. Declare
-            nullable nested fields in both schemas. For string UUIDs, use a
+            nullable nested fields in both schemas. Named union branches must
+            use their full Avro names in the same order. For string UUIDs, use a
             16-byte fixed binary field with `logicalType` metadata set to `uuid`.
     """

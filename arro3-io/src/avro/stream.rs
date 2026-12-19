@@ -68,6 +68,9 @@ enum State {
 }
 
 /// Decode framed Avro records incrementally, one writer schema per batch.
+///
+/// In arrow-avro 60.2 splitting records across pushes can silently duplicate
+/// array elements or map entries.
 #[pyclass(name = "AvroPushDecoder", module = "arro3.io.avro")]
 pub struct AvroPushDecoder {
     decoder: Decoder,
@@ -201,6 +204,9 @@ impl AvroPushDecoder {
 }
 
 /// Read Avro frames with a single writer fingerprint as an Arrow stream.
+///
+/// In arrow-avro 60.2 records split across file reads can contain duplicate
+/// array elements or map entries.
 #[pyfunction]
 #[pyo3(signature = (
     file, *, schema_store, reader_schema=None, batch_size=None,

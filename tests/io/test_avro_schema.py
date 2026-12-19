@@ -1,6 +1,8 @@
 import pytest
 from arro3.io.avro import SchemaStore, fingerprint
 
+from .avro_helpers import KnownAvroFailure, assert_avro_result
+
 SCHEMA = '{"type":"record","name":"Event","fields":[{"name":"x","type":"long"}]}'
 
 
@@ -82,9 +84,13 @@ def test_unresolved_type_does_not_reserve_key():
 
 @pytest.mark.xfail(
     strict=True,
-    raises=AssertionError,
+    raises=KnownAvroFailure,
     reason="arrow-avro 60.2 fingerprints the empty namespace differently",
 )
 def test_empty_namespace_fingerprint():
     explicit = SCHEMA.replace('"name":"Event"', '"name":"Event","namespace":""')
-    assert SchemaStore.rabin().register(explicit) == 0x456D753DC726C698
+    assert_avro_result(
+        SchemaStore.rabin().register(explicit),
+        0x456D753DC726C698,
+        known_failure=0x5D8BE649ACE391B7,
+    )

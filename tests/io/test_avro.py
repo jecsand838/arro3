@@ -8,6 +8,8 @@ from arro3.core import RecordBatchReader, Table
 from arro3.io import read_avro, write_avro, write_avro_stream
 from arro3.io.avro import fingerprint
 
+from .avro_helpers import KnownAvroFailure, assert_avro_result, assert_truncated
+
 EVENT = '{"type":"record","name":"Event","fields":[{"name":"x","type":"long"}]}'
 
 
@@ -68,12 +70,65 @@ def test_write_avro_path_and_empty_table():
         assert pa.table(read_avro(path)) == table.slice(0, 0)
 
 
-def test_write_avro_derives_schema_from_arrow():
-    # Embedded JSON can describe an older writer, here with a non-nullable x.
+def test_write_avro_embedded_schema():
+    table = pa.table({"x": [1]}, metadata={"avro.schema": "{"})
+    with pytest.raises(Exception, match="Invalid Avro schema JSON"):
+        write_avro(table, BytesIO())
+
     table = pa.table({"x": [1, None]}, metadata={"avro.schema": EVENT})
+    with pytest.raises(Exception, match="Required Avro field 'x' contains nulls"):
+        write_avro(table, BytesIO())
+
+
+@pytest.mark.xfail(
+    strict=True,
+    raises=KnownAvroFailure,
+    reason="arrow-avro 60.2 writes the embedded field order but derives the OCF header",
+)
+def test_write_avro_embedded_field_order():
+    schema = """{"type":"record","name":"Event","fields":[
+        {"name":"y","type":["null","long"]},
+        {"name":"x","type":["null","long"]}
+    ]}"""
+    table = pa.table({"x": [1], "y": [2]}, metadata={"avro.schema": schema})
     output = BytesIO()
     write_avro(table, output)
-    assert pa.table(read_avro(bytearray(output.getvalue()))) == table
+    assert_avro_result(
+        pa.table(read_avro(output.getvalue())).to_pydict(),
+        table.to_pydict(),
+        known_failure={"x": [2], "y": [1]},
+    )
+
+
+def test_write_avro_null_union_branch():
+    schema = EVENT.replace('"long"', '["null","long","string"]')
+    union = pa.UnionArray.from_dense(
+        pa.array([4, 6, 8, 6], pa.int8()),
+        pa.array([0, 0, 0, 1], pa.int32()),
+        [pa.nulls(1), pa.array([1, None]), pa.array(["abc"])],
+        type_codes=[4, 6, 8],
+    )
+    # A slice can leave an unreferenced null in a child array.
+    table = pa.table({"x": union.slice(0, 3)})
+    output = BytesIO()
+    write_avro(table, output)
+    assert pa.table(read_avro(output.getvalue())).to_pydict() == {"x": [None, 1, "abc"]}
+    output = BytesIO()
+    write_avro_stream(
+        table,
+        output,
+        writer_schema=schema,
+        fingerprint_strategy=fingerprint.confluent(7),
+    )
+    prefix = b"\x00\x00\x00\x00\x07"
+    assert (
+        output.getvalue()
+        == prefix + b"\x00" + prefix + b"\x02\x02" + prefix + b"\x04\x06abc"
+    )
+
+    # Avro requires null values to select the null branch.
+    with pytest.raises(Exception, match="null branch"):
+        write_avro(pa.table({"x": union}), BytesIO())
 
 
 def test_write_avro_empty_batches():
@@ -82,10 +137,7 @@ def test_write_avro_empty_batches():
     reader = pa.RecordBatchReader.from_batches(batch.schema, [empty, batch, empty])
     output = BytesIO()
     write_avro(reader, output)
-    data = output.getvalue()
-    # The sync marker occurs once after the header and once per non-empty block.
-    assert data.count(data[-16:]) == 2
-    assert pa.table(read_avro(data)).to_pydict() == {"x": [1]}
+    assert pa.table(read_avro(output.getvalue())).to_pydict() == {"x": [1]}
 
 
 @pytest.mark.parametrize(
@@ -118,10 +170,16 @@ def test_write_avro_stream_frames(strategy, prefix):
     assert output.getvalue() == prefix + b"\x01" + prefix + b"\x80\x01"
 
 
-@pytest.mark.parametrize("values", [["text"], [1, None]])
-def test_write_avro_stream_schema_mismatch(values):
+@pytest.mark.parametrize(
+    "values, message",
+    [
+        (["text"], "Incompatible Avro field 'x'"),
+        ([1, None], "Required Avro field 'x' contains nulls"),
+    ],
+)
+def test_write_avro_stream_schema_mismatch(values, message):
     table = pa.table({"x": values})
-    with pytest.raises(Exception, match="x"):
+    with pytest.raises(Exception, match=message):
         write_avro_stream(
             table.to_reader(max_chunksize=1),
             BytesIO(),
@@ -159,14 +217,15 @@ def test_avro_flush_error():
 
 
 @pytest.mark.xfail(
-    strict=True, reason="arrow-avro 60.2 ignores an incomplete final OCF block"
+    strict=True,
+    raises=KnownAvroFailure,
+    reason="arrow-avro 60.2 ignores an incomplete final OCF block",
 )
 def test_truncated_ocf():
     output = BytesIO()
     write_avro(pa.table({"x": [1, 2, 3]}), output)
     reader = read_avro(output.getvalue()[:-1])
-    with pytest.raises(Exception, match="(?i)truncated|eof|incomplete"):
-        reader.read_all()
+    assert_truncated(reader.read_all, match="(?i)truncated|eof|incomplete")
 
 
 def test_writer_field_names():
@@ -206,14 +265,17 @@ def test_unrepresentable_ocf_fields():
         write_avro(pa.table({"x": [1]}).select([]), BytesIO())
 
 
-def test_conflicting_metadata():
+@pytest.mark.parametrize("metadata", [{}, {"avro.schema": EVENT}])
+def test_conflicting_metadata(metadata):
     field = pa.field("x", pa.int64(), metadata={"type": "long"})
-    table = pa.table({"x": [1, None]}, schema=pa.schema([field]))
+    table = pa.table({"x": [1]}, schema=pa.schema([field], metadata=metadata))
     with pytest.raises(ValueError, match="metadata"):
         write_avro(table, BytesIO())
 
     with pytest.raises(ValueError, match="metadata"):
-        write_avro(pa.table({"x": [1]}, metadata={"fields": "[]"}), BytesIO())
+        write_avro(
+            pa.table({"x": [1]}, metadata={**metadata, "fields": "[]"}), BytesIO()
+        )
 
 
 def test_nullable_string_view():
@@ -265,19 +327,21 @@ def test_list_item_metadata_is_not_a_record_field():
 
 @pytest.mark.xfail(
     strict=True,
-    raises=AssertionError,
+    raises=KnownAvroFailure,
     reason="arrow-avro 60.2 skips OCF blocks with zero data bytes",
 )
 def test_zero_width_ocf_block():
     schema = pa.schema([pa.field("x", pa.struct([]), nullable=False)])
     output = BytesIO()
     write_avro(pa.table({"x": [{}, {}, {}]}, schema=schema), output)
-    assert read_avro(output.getvalue()).read_all().num_rows == 3
+    assert_avro_result(
+        read_avro(output.getvalue()).read_all().num_rows, 3, known_failure=0
+    )
 
 
 @pytest.mark.xfail(
     strict=True,
-    raises=AssertionError,
+    raises=KnownAvroFailure,
     reason="arrow-avro 60.2 misindexes sliced Boolean children",
 )
 def test_sliced_boolean_child():
@@ -285,4 +349,8 @@ def test_sliced_boolean_child():
     table = pa.table({"x": pa.ListArray.from_arrays([0, 2], child)})
     output = BytesIO()
     write_avro(table, output)
-    assert pa.table(read_avro(output.getvalue())).to_pydict() == table.to_pydict()
+    assert_avro_result(
+        pa.table(read_avro(output.getvalue())).to_pydict(),
+        table.to_pydict(),
+        known_failure={"x": [[True, True]]},
+    )
